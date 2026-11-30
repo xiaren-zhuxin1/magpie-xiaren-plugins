@@ -20,8 +20,9 @@ CodeArts（华为云码道）认证 provider 插件，用于 [magpie](https://us
   回退到 `GET /api/v1/queue/status` 与 `GET /api/v1/queue/wait/query`（旧路由优先，
   26.11.200 行为不变）；实测 302 的 chat 不需要 `X-HW-ID`/`client_version` 指纹头
   （真实请求 200），故不新增；`MAGPIE_CODEARTS_OPENGW_HOST` 可指向 gamma 网关
-  (`snapengine-apig.cn-north-7`)，`MAGPIE_CODEARTS_CHAT_API_BASE` 可覆盖 chat 基址。
-  版本升至 0.3.29；端点矩阵见 `docs/26.11.302-drift.md`。
+  (`snapengine-apig.cn-north-7`)，`MAGPIE_CODEARTS_CHAT_API_BASE` 可覆盖 chat 基址
+  （覆盖的主机同时纳入签名允许集；队列新路由 400 继续回退；退役记忆按主机）。
+  版本升至 0.3.30；端点矩阵见 `docs/26.11.302-drift.md`。
 
 ## 验证状态
 

@@ -252,7 +252,8 @@ const queueNewUrlsOf = (traceId) => [
 // move); the two 26.11.302 routes after a 404. `traceQueueRetired` remembers
 // that 404, so later polls stop spending a request on the route that is gone.
 const queuePollUrlsOf = (traceId) => [TRACE_QUEUE_URL(traceId), ...queueNewUrlsOf(traceId)]
-let traceQueueRetired = false
+// Hosts whose trace-queue route answered 404: later polls on that host skip it.
+const traceQueueRetired = new Set()
 const QUEUE_BUDGET_MS = 300_000
 /** magpie's: "1" when another candidate follows this request. */
 const FALLBACK_HEADER = "x-magpie-fallback"
@@ -2850,18 +2851,28 @@ function sealBlamed(status, headers, text) {
 
 /** One signed call on a queued trace: GET is where it stands, DELETE takes it out. */
 async function traceQueueCall(method, cred, traceId, context, signal) {
+  const first = TRACE_QUEUE_URL(traceId)
+  let retired = false
+  try { retired = traceQueueRetired.has(new URL(onStation(first, cred)).host) } catch {}
   const raws = method !== "GET"
-    ? [TRACE_QUEUE_URL(traceId)]
-    : (traceQueueRetired ? queueNewUrlsOf(traceId) : queuePollUrlsOf(traceId))
+    ? [first]
+    : (retired ? queueNewUrlsOf(traceId) : queuePollUrlsOf(traceId))
   let last
   for (const raw of raws) {
     const url = onStation(raw, cred)
     const headers = await signFor(cred, method, url, new Uint8Array())
     headers.set(SESSION_HEADER, context.sessionId)
     last = await context.fetcher(url, { method, headers, signal, redirect: "error" })
-    // A retired route answers APIG.0101 (404): remember it, and ask the new ones.
-    if (last.status !== 404) return last
-    if (raw === TRACE_QUEUE_URL(traceId)) traceQueueRetired = true
+    const isOld = raw === first
+    // A retired route answers APIG.0101 (404): remember it per host, and ask the
+    // new ones. The 302 `queue/status` answers 400 until it gets a parameter, so
+    // a 400 from a new route also moves the poll on instead of ending it.
+    if (isOld && last.status === 404) {
+      try { traceQueueRetired.add(new URL(url).host) } catch {}
+      continue
+    }
+    if (!isOld && last.status === 400) continue
+    return last
   }
   return last
 }
@@ -2964,9 +2975,12 @@ function onStation(url, cred) {
 // 26.11.302 gets its chat base from the server's own config (`chatDomain` /
 // `agentModeDomain`), so it is not always the station's snap host. Keep the
 // station default and let MAGPIE_CODEARTS_CHAT_API_BASE point it elsewhere
-// without a code change if a deployment moves it.
-const chatBaseOf = (cred) =>
-  String(process.env.MAGPIE_CODEARTS_CHAT_API_BASE || `${stationOf(cred).snap}/api/v2`).replace(/\/+$/, "")
+// without a code change if a deployment moves it. The override's host is
+// admitted for signing too (see isSignedHostUrl), or the request would be
+// refused before it left.
+const chatApiBaseOverrideOf = (env = process.env) =>
+  String(env?.MAGPIE_CODEARTS_CHAT_API_BASE || "").replace(/\/+$/, "")
+const chatBaseOf = (cred) => chatApiBaseOverrideOf() || `${stationOf(cred).snap}/api/v2`
 
 /**
  * Is this an https URL (default port) on one of the hosts the credentials go
@@ -2976,6 +2990,12 @@ function isSignedHostUrl(url, cred) {
   try {
     const u = new URL(url)
     const hosts = cred ? new Set(apiHostsOf(stationOf(cred))) : SIGNED_HOSTS
+    // A chat base moved by MAGPIE_CODEARTS_CHAT_API_BASE is the one host this
+    // plugin is told to sign that isn't the station's own.
+    const override = chatApiBaseOverrideOf()
+    if (override) {
+      try { hosts.add(new URL(override).host) } catch {}
+    }
     return u.protocol === "https:" && hosts.has(u.host)
   } catch {
     return false

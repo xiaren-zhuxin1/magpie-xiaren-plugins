@@ -5826,3 +5826,39 @@ test("the opengw host is overridable for a gamma/regional deployment, with the s
     "https://snapengine-apig.cn-north-7.myhuaweicloud.com",
   )
 })
+
+test("a chat base moved by MAGPIE_CODEARTS_CHAT_API_BASE is admitted for signing", async () => {
+  const cred = await makeCred()
+  const before = process.env.MAGPIE_CODEARTS_CHAT_API_BASE
+  process.env.MAGPIE_CODEARTS_CHAT_API_BASE = "https://chat-moved.example.test/api/v2/"
+  try {
+    assert.equal(x.chatBaseOf(cred), "https://chat-moved.example.test/api/v2")
+    assert.equal(x.isSignedHostUrl("https://chat-moved.example.test/api/v2/chat/completions", cred), true)
+    assert.equal(x.isSignedHostUrl("https://chat-moved.example.test/api/v2/chat/completions"), true)
+  } finally {
+    if (before === undefined) delete process.env.MAGPIE_CODEARTS_CHAT_API_BASE
+    else process.env.MAGPIE_CODEARTS_CHAT_API_BASE = before
+  }
+})
+
+test("a 400 from the 302 queue status moves the poll on to the next route", async () => {
+  const cred = await makeCred()
+  const calls = []
+  const fetcher = async (url) => {
+    calls.push(String(url))
+    if (String(url) === x.TRACE_QUEUE_URL("T8")) {
+      return new Response(JSON.stringify({ error_code: "APIG.0101" }), { status: 404 })
+    }
+    if (String(url).startsWith(x.QUEUE_STATUS_URL)) {
+      return new Response(JSON.stringify({ error_code: "PARAM_VALUE_CANNOT_NULL" }), { status: 400 })
+    }
+    if (String(url).startsWith(x.QUEUE_WAIT_QUERY_URL)) {
+      return new Response(JSON.stringify({ "glm-5.3": false }), { status: 200 })
+    }
+    return new Response("", { status: 500 })
+  }
+  const res = await x.traceQueueCall("GET", cred, "T8", { sessionId: "s", fetcher })
+  assert.equal(res.status, 200)
+  const tail = calls.filter((u) => u !== x.TRACE_QUEUE_URL("T8"))
+  assert.deepEqual(tail, [`${x.QUEUE_STATUS_URL}?trace_id=T8`, `${x.QUEUE_WAIT_QUERY_URL}?trace_id=T8`])
+})
