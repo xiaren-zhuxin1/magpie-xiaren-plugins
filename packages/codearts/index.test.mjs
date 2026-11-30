@@ -5388,6 +5388,8 @@ test("a chat sends only the `x-…` headers the kernel sends, whatever the host 
   ]) {
     assert.equal(h.has(there), true, `${there} is part of the kernel's chat identity`)
   }
+  // 26.11.302's fingerprint: the agent's own name, on every chat.
+  assert.equal(h.get("X-HW-ID"), "com.huawei.devagent")
   // Its own User-Agent names the kernel build, never a browser's — and is left off
   // entirely when no build can be read.
   const kernel = x.kernelVersion()
@@ -5651,6 +5653,8 @@ test("with no version to claim, the chat leaves those three headers off and does
   for (const k of ["plugin-version", "ide-version", "x-ot-client-version"]) {
     assert.equal(h.get(k), null, `${k} must be left off when no version is known`)
   }
+  assert.equal(h.get("client_version"), null)
+  assert.equal(h.get("X-HW-ID"), "com.huawei.devagent")
 })
 
 test("a version it can claim sends the version headers, and tries to seal", async () => {
@@ -5670,6 +5674,7 @@ test("a version it can claim sends the version headers, and tries to seal", asyn
   assert.equal(chat.get("plugin-version"), "26.11.200")
   assert.equal(chat.get("ide-version"), "26.11.200")
   assert.equal(chat.get("x-ot-client-version"), "26.11.200")
+  assert.equal(chat.get("client_version"), "Vscode_26.11.200")
   assert.equal(chat.has("X-Encrypt-Algo"), false, "a failed negotiation falls back to plaintext")
 })
 test("the IDE is found without anyone setting an env var: registry, then the kernel file name", () => {
