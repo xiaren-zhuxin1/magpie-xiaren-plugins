@@ -63,8 +63,14 @@ const CHAT_API_BASE = "https://snap-access.cn-north-4.myhuaweicloud.com/api/v2"
 const SNAP_HOST = "https://snap-access.cn-north-4.myhuaweicloud.com"
 const SNAP_MODEL_BUILTIN_URL = `${SNAP_HOST}/v1/model/builtin`
 const SNAP_STATISTICS_URL = `${SNAP_HOST}/snap-manager/v1/statistics/plugin`
-// opengw gateway config: the benefit/free-quota model set.
-const OPENGW_HOST = "https://opengw.developer.huaweicloud.com"
+// opengw gateway config: the benefit/free-quota model set. A gamma (or another
+// region's) deployment answers the same paths on snapengine-apig.cn-north-7
+// (26.11.302 `Rce()`: `isGammaVersion ? sn...cn-north-7 : opengw`).
+// MAGPIE_CODEARTS_OPENGW_HOST selects it without a code change; the default
+// stays the mainland stable host, so a non-gamma account is unaffected.
+const opengwHostOf = (env = process.env) =>
+  String(env?.MAGPIE_CODEARTS_OPENGW_HOST || "https://opengw.developer.huaweicloud.com").replace(/\/+$/, "")
+const OPENGW_HOST = opengwHostOf()
 const OPENGW_GATEWAY_CONFIG_URL = `${OPENGW_HOST}/api/v1/gateway/config`
 // The stations an account lives on, each with the API hosts its credential is
 // signed for (#998). The mainland one is where the browser sign-in lands; the
@@ -231,6 +237,22 @@ const CONVERSATION_HEADER = "x-magpie-conversation-id"
 // and a `trace-id`; the agent polls this until the trace is `promoted`, then
 // sends the request again, and DELETEs it when it gives up.
 const TRACE_QUEUE_URL = (traceId) => `${SNAP_HOST}/api/v1/concurrency/trace-queues/${encodeURIComponent(traceId)}`
+// 26.11.302 retires the trace-queue route above (APIG.0101 404) and answers the
+// queue on two GET-only routes instead. Keep the old route first, so a 26.11.200
+// gateway's behaviour does not move, and fall back to the two 26.11.302 routes
+// on a 404; `traceQueueRetired` remembers that 404 so later polls stop spending
+// requests on the route that is gone.
+const QUEUE_STATUS_URL = `${SNAP_HOST}/api/v1/queue/status`
+const QUEUE_WAIT_QUERY_URL = `${SNAP_HOST}/api/v1/queue/wait/query`
+const queueNewUrlsOf = (traceId) => [
+  `${QUEUE_STATUS_URL}?trace_id=${encodeURIComponent(traceId)}`,
+  `${QUEUE_WAIT_QUERY_URL}?trace_id=${encodeURIComponent(traceId)}`,
+]
+// The old route first (a 26.11.200 gateway answers it, so its behaviour does not
+// move); the two 26.11.302 routes after a 404. `traceQueueRetired` remembers
+// that 404, so later polls stop spending a request on the route that is gone.
+const queuePollUrlsOf = (traceId) => [TRACE_QUEUE_URL(traceId), ...queueNewUrlsOf(traceId)]
+let traceQueueRetired = false
 const QUEUE_BUDGET_MS = 300_000
 /** magpie's: "1" when another candidate follows this request. */
 const FALLBACK_HEADER = "x-magpie-fallback"
@@ -2828,10 +2850,20 @@ function sealBlamed(status, headers, text) {
 
 /** One signed call on a queued trace: GET is where it stands, DELETE takes it out. */
 async function traceQueueCall(method, cred, traceId, context, signal) {
-  const url = onStation(TRACE_QUEUE_URL(traceId), cred)
-  const headers = await signFor(cred, method, url, new Uint8Array())
-  headers.set(SESSION_HEADER, context.sessionId)
-  return context.fetcher(url, { method, headers, signal, redirect: "error" })
+  const raws = method !== "GET"
+    ? [TRACE_QUEUE_URL(traceId)]
+    : (traceQueueRetired ? queueNewUrlsOf(traceId) : queuePollUrlsOf(traceId))
+  let last
+  for (const raw of raws) {
+    const url = onStation(raw, cred)
+    const headers = await signFor(cred, method, url, new Uint8Array())
+    headers.set(SESSION_HEADER, context.sessionId)
+    last = await context.fetcher(url, { method, headers, signal, redirect: "error" })
+    // A retired route answers APIG.0101 (404): remember it, and ask the new ones.
+    if (last.status !== 404) return last
+    if (raw === TRACE_QUEUE_URL(traceId)) traceQueueRetired = true
+  }
+  return last
 }
 
 /** The caller's signal, bounded to `ms` from now: a call that hangs can't outlast the wait it is part of. */
@@ -2878,10 +2910,13 @@ async function waitInQueue(cred, queued, context, signal, deadline) {
         }
         continue
       }
-      const status = String(body?.status ?? "queued")
-      if (status === "promoted") return "promoted"
-      if (status === "not_found" || status === "error") return "gone"
-      retryAfter = pollSeconds(num(body?.retry_after) || retryAfter)
+      // The 26.11.302 queue routes may name the state differently from the old
+      // trace-queue route, so read the shapes both have been seen to use and
+      // keep "queued" as the default (a wait, bounded by its own deadline).
+      const status = String(body?.status ?? body?.queue_status ?? body?.state ?? "queued").toLowerCase()
+      if (status === "promoted" || status === "ready" || status === "done" || status === "success") return "promoted"
+      if (status === "not_found" || status === "error" || status === "gone" || status === "expired") return "gone"
+      retryAfter = pollSeconds(num(body?.retry_after ?? body?.retryAfter ?? body?.retryAfterSeconds) || retryAfter)
     }
   } catch (e) {
     leave()
@@ -5100,7 +5135,7 @@ async function persistCredential(client, account, cred) {
 // for tests (never a plugin: magpie only calls exported functions)
 export const _internal = {
   PROVIDER, NPM, CATALOG, CONTEXT_WINDOWS, BENEFIT_MODEL_FALLBACK, MAX_OUTPUT_TOKENS,
-  CHAT_API_BASE, SNAP_MODEL_BUILTIN_URL, SNAP_STATISTICS_URL, OPENGW_GATEWAY_CONFIG_URL, BENEFIT_BALANCE_URL,
+  CHAT_API_BASE, SNAP_MODEL_BUILTIN_URL, SNAP_STATISTICS_URL, OPENGW_GATEWAY_CONFIG_URL, opengwHostOf, BENEFIT_BALANCE_URL,
   OPS_DELIVERY_URL, OPS_CLAIM_URL, OPS_CONFIRM_URL, SESSION_LIMIT_ERROR, ACCOUNT_MAX_INFLIGHT,
   STS_TOKEN_ENDPOINT, CLIENT_ID, REDIRECT_PATH,
   firstOf, asRecord, safeJson, num, clamp, prettify, normalizeModelId, upstreamModelId, formatCredit,
@@ -5130,7 +5165,7 @@ export const _internal = {
   TOOL_NAME_LIMIT, cutToolName, shortenToolNames, lastUserPrompt, restoreToolNames, restoreToolNamesInStream,
   parseSseEvents, errorCodeOf, errorMessageOf, isStaleCredential, isRateLimitCode, embeddedErrorStatus, isNotMultimodal, classifyHead,
   peekAnswer, completionFromChunks, createConcurrencyGate, delay, retryDelayMs,
-  isRegularModel, queueInfoOf, waitInQueue, TRACE_QUEUE_URL, SESSION_HEADER,
+  isRegularModel, queueInfoOf, waitInQueue, TRACE_QUEUE_URL, QUEUE_STATUS_URL, QUEUE_WAIT_QUERY_URL, queuePollUrlsOf, SESSION_HEADER,
   snapRequest, dailyCheckin,
   parseModelInfo, extractArray, fetchRemoteModels, creditWindow, benefitWindow, usageFromStatistics,
   STATIONS, stationOf, onStation, chatBaseOf, apiHostsOf, tokenWindows, formatCount,

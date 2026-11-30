@@ -5789,3 +5789,40 @@ test("the chat body carries user_prompt and tool_stream, which the console reads
   assert.equal("user_prompt" in noPrompt, false)
   assert.equal(noPrompt.tool_stream, true)
 })
+
+// 26.11.302 moved the queue poll to two GET routes and retired the trace-queue
+// one (APIG.0101 404). The poller keeps the old route first, so a 26.11.200
+// gateway's behaviour does not move, and falls back to the new ones on a 404.
+test("the queue poll keeps the old route first and the 302 routes after it", () => {
+  const urls = x.queuePollUrlsOf("T1")
+  assert.equal(urls[0], x.TRACE_QUEUE_URL("T1"))
+  assert.equal(urls[1], `${x.QUEUE_STATUS_URL}?trace_id=T1`)
+  assert.equal(urls[2], `${x.QUEUE_WAIT_QUERY_URL}?trace_id=T1`)
+})
+
+test("a retired trace-queue route falls back to the 302 queue routes, then is remembered", async () => {
+  const cred = await makeCred()
+  const calls = []
+  const fetcher = async (url) => {
+    calls.push(String(url))
+    if (String(url) === x.TRACE_QUEUE_URL("T7")) {
+      return new Response(JSON.stringify({ error_code: "APIG.0101" }), { status: 404 })
+    }
+    return new Response(JSON.stringify({ status: "promoted" }), { status: 200 })
+  }
+  const ctx = { sessionId: "s", fetcher }
+  await x.traceQueueCall("GET", cred, "T7", ctx)
+  assert.equal(calls[0], x.TRACE_QUEUE_URL("T7"))
+  assert.equal(calls[1], `${x.QUEUE_STATUS_URL}?trace_id=T7`)
+  calls.length = 0
+  await x.traceQueueCall("GET", cred, "T7", ctx)
+  assert.deepEqual(calls, [`${x.QUEUE_STATUS_URL}?trace_id=T7`])
+})
+
+test("the opengw host is overridable for a gamma/regional deployment, with the stable default", () => {
+  assert.equal(x.opengwHostOf({}), "https://opengw.developer.huaweicloud.com")
+  assert.equal(
+    x.opengwHostOf({ MAGPIE_CODEARTS_OPENGW_HOST: "https://snapengine-apig.cn-north-7.myhuaweicloud.com/" }),
+    "https://snapengine-apig.cn-north-7.myhuaweicloud.com",
+  )
+})
