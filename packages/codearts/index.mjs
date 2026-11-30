@@ -269,9 +269,6 @@ const ACCOUNT_MAX_INFLIGHT = 3
 const CLIENT_TYPE = "IDE"
 const CLIENT_PLUGIN_NAME = "codemate_vscode"
 const CLIENT_IDE_NAME = "VSCode"
-// 26.11.302's client fingerprint: `X-HW-ID: com.huawei.devagent` (nightly `w7()`
-// builds send it beside `client_version: Vscode_<build>` and `plugin-version`).
-const CLIENT_HW_ID = "com.huawei.devagent"
 // The IDE version this client claims. MAGPIE_CODEARTS_CLIENT_VERSION overrides
 // it; otherwise the installed CodeArts Agent's own product.json wins, so an
 // upgraded IDE does not leave the plugin claiming an old build.
@@ -2817,7 +2814,6 @@ const CHAT_X_HEADERS = new Set([
   "x-ot-session-id", "user-session-id", "x-ot-parent-session-id",
   "x-ot-trace-id", "x-ot-span-id", "x-snap-traceid", "x-ot-function",
   "x-ot-client-type", "x-ot-client-version", "user-msg-id",
-  "x-hw-id",
   "x-security-token", "x-sdk-date", "x-sdk-content-sha256",
   "x-language", "x-encrypt-algo", "x-encrypt-key-id",
   "x-encrypt-iv", "x-encrypt-tag", "x-encrypt-ts",
@@ -2917,7 +2913,11 @@ async function waitInQueue(cred, queued, context, signal, deadline) {
       // The 26.11.302 queue routes may name the state differently from the old
       // trace-queue route, so read the shapes both have been seen to use and
       // keep "queued" as the default (a wait, bounded by its own deadline).
-      const status = String(body?.status ?? body?.queue_status ?? body?.state ?? "queued").toLowerCase()
+      const status = String(body?.status ?? body?.queue_status ?? body?.state ?? "").toLowerCase()
+      // An answer that names no queue state (the 302 `queue/wait/query` returns a
+      // model availability map, for one) is not a queue this request can wait on:
+      // end the wait rather than polling until its deadline.
+      if (!status) return "gone"
       if (status === "promoted" || status === "ready" || status === "done" || status === "success") return "promoted"
       if (status === "not_found" || status === "error" || status === "gone" || status === "expired") return "gone"
       retryAfter = pollSeconds(num(body?.retry_after ?? body?.retryAfter ?? body?.retryAfterSeconds) || retryAfter)
@@ -3113,11 +3113,6 @@ async function signedFetch(cred, input, init, context) {
     if (version) headers.set("plugin-version", version)
     headers.set("ide-name", CLIENT_IDE_NAME)
     if (version) headers.set("ide-version", version)
-    // 26.11.302's client fingerprint, beside the version headers above: X-HW-ID
-    // names the agent itself (`com.huawei.devagent`), and client_version repeats
-    // the build as `Vscode_<build>` — the kernel's `Mr(t = !0)`.
-    headers.set("X-HW-ID", CLIENT_HW_ID)
-    if (version) headers.set("client_version", `Vscode_${version}`)
     // The kernel names the feature here: `agent-claw` for every chat it sends
     // (measured 44/44), not an empty value.
     headers.set("x-ot-function", CHAT_OT_FUNCTION)
