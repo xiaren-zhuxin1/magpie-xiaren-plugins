@@ -16,6 +16,12 @@ CodeArts（华为云码道）认证 provider 插件，用于 [magpie](https://us
 - **请求头对齐真实内核**：chat 请求删除 `lang` / `Chat-Id` / `Session-Id`，会话只认 `x-ot-session-id`。
 - **工程清理**：日志形状改为仓库惯例的 `{ body: { service, level, message } }` 并补 `.catch`；
   删除死字段 `chatId`；版本升至 0.3.24。
+- **适配 CodeArts Agent 26.11.302**：队列轮询在旧 `trace-queues` 路由返回 404 时
+  回退到 `GET /api/v1/queue/status` 与 `GET /api/v1/queue/wait/query`（旧路由优先，
+  26.11.200 行为不变）；chat 增加 302 的客户端指纹头 `X-HW-ID: com.huawei.devagent`
+  与 `client_version: Vscode_<版本>`；`MAGPIE_CODEARTS_OPENGW_HOST` 可指向 gamma 网关
+  (`snapengine-apig.cn-north-7`)，`MAGPIE_CODEARTS_CHAT_API_BASE` 可覆盖 chat 基址。
+  版本升至 0.3.28；端点矩阵见 `docs/26.11.302-drift.md`。
 
 ## 验证状态
 
