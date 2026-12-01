@@ -10,6 +10,7 @@
 // those of its current desktop app (see SITES' app, cli and appName).
 
 import { createHash, randomBytes } from "node:crypto"
+import { execFile } from "node:child_process"
 import { closeSync, createReadStream, openSync, readFileSync, readdirSync, readSync, statSync } from "node:fs"
 import { createRequire } from "node:module"
 import { arch, cpus, homedir, hostname, release, totalmem, userInfo } from "node:os"
@@ -223,6 +224,102 @@ function deviceHeaders() {
   const out = { "X-Custom-Channel-Id": DEVICE_CHANNEL_ID }
   if (device.id) out["X-Device-Id-List"] = JSON.stringify({ qimei36: device.id })
   return out
+}
+
+// X-Device-Token is the TuringShield token WorkBuddy's desktop app asks its own
+// N-API bridge for before a prompt (turing-sdk.js: configure(channelId,
+// productName, productVersion), then fetchDeviceToken) and sends on its
+// requests; its check-in attaches it by name (account.js'
+// getCheckinRequestHeaders), which is what a claim turned away while the
+// credits still read may be missing. 5.11.3's product.json names channelId
+// 109144, the token is refreshed every five minutes
+// (DEFAULT_REFRESH_INTERVAL_MS) and asked again on a miss. It is asked for in a
+// child node rather than loaded here: a native DLL is not something to put in
+// the host's own process, and a crash there must not take a chat with it.
+// MAGPIE_WORKBUDDY_DEVICE_TOKEN names one outright.
+const DEVICE_TOKEN_ENV = "MAGPIE_WORKBUDDY_DEVICE_TOKEN"
+const TURING_CHANNEL_ID = 109144
+const TURING_TTL_MS = 5 * 60 * 1000
+const TURING_ASK_MS = 25 * 1000
+const turing = { token: "", at: 0, asking: false }
+
+function turingChannelId(dir) {
+  const product = dir ? readPackageJson(join(dir, "resources", "app.asar.unpacked", "cli", "product.json")) : undefined
+  const named = product?.config?.turingSdk?.channelId
+  return Number.isInteger(named) && named > 0 && named <= 2147483647 ? named : TURING_CHANNEL_ID
+}
+
+function turingBridgeFile(dir) {
+  return join(dir, "resources", "app.asar.unpacked", "native", "turing-sdk", "index.cjs")
+}
+
+// askTuring makes the app's own bridge call in a child node, which prints one
+// JSON line back: the token, or why there is none.
+function askTuring(dir, channelId, done) {
+  const script = [
+    `const bridge = require(${JSON.stringify(turingBridgeFile(dir))})`,
+    `if (!bridge.isSupported()) { process.stdout.write(JSON.stringify({ ok: false, error: bridge.getLoadError() }) + "\\n"); process.exit(0) }`,
+    `bridge.configure(${channelId}, "WorkBuddy", ${JSON.stringify(appVersion())})`,
+    `bridge.fetchDeviceToken({ usingCachedMessage: true, includesOutdatedMessage: true, includesDeviceInfo: true, timeoutMs: 15000 })`,
+    `  .then((t) => process.stdout.write(JSON.stringify({ ok: true, token: String(t) }) + "\\n"))`,
+    `  .catch((e) => process.stdout.write(JSON.stringify({ ok: false, error: String((e && e.message) || e) }) + "\\n"))`,
+  ].join("\n")
+  try {
+    execFile(process.execPath, ["-e", script], { timeout: TURING_ASK_MS, windowsHide: true }, (err, stdout) => {
+      if (err) {
+        done("")
+        return
+      }
+      const lines = String(stdout ?? "").trim().split("\n")
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const said = JSON.parse(lines[i])
+          done(said?.ok && typeof said.token === "string" && said.token.trim() ? said.token.trim() : "")
+          return
+        } catch {}
+      }
+      done("")
+    })
+  } catch {
+    done("")
+  }
+}
+
+// startTuring asks once at a time. A failure is retried no sooner than the
+// token's own five minutes, so an install without the SDK costs one spawn, not
+// one per request.
+function startTuring() {
+  if (turing.asking) return
+  const dir = workbuddyDir()
+  if (!dir) return
+  try {
+    statSync(turingBridgeFile(dir))
+  } catch {
+    turing.at = Date.now()
+    return
+  }
+  turing.asking = true
+  askTuring(dir, turingChannelId(dir), (token) => {
+    turing.asking = false
+    if (token) {
+      turing.token = token
+      turing.at = Date.now()
+    } else {
+      // held back for the token's own life, so a broken bridge is not asked on
+      // every request
+      turing.at = Date.now()
+    }
+  })
+}
+
+// deviceToken is the token to send, "" until one is known. A cached token is
+// sent while it lasts and asked for again in the background once its five
+// minutes are up, as the app sends its own cached one.
+function deviceToken() {
+  const given = String(process.env[DEVICE_TOKEN_ENV] ?? "").trim()
+  if (given) return given
+  if (!turing.token || Date.now() - turing.at >= TURING_TTL_MS) startTuring()
+  return turing.token
 }
 
 // traceHeaders is the correlation WorkBuddy's own gateway requests carry
@@ -669,6 +766,8 @@ function sign(site, a, headers) {
   // deviceHeaders): both builds send them from providers, not per endpoint
   for (const [k, v] of Object.entries(clientIdentityHeaders())) headers.set(k, v)
   for (const [k, v] of Object.entries(deviceHeaders())) headers.set(k, v)
+  const token = deviceToken()
+  if (token) headers.set("X-Device-Token", token)
   for (const [k, v] of Object.entries(enterpriseHeaders(a))) headers.set(k, v)
 }
 
@@ -2021,6 +2120,7 @@ async function sendReports(site, a, bodies) {
           Accept: "application/json, text/plain, */*", "Content-Type": "application/json", "User-Agent": cliAgent(site),
           "X-Request-ID": hex(), "X-Product": "SaaS", Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "",
           "X-Domain": domainOf(site, a), "X-Requested-With": "XMLHttpRequest",
+          ...(deviceToken() ? { "X-Device-Token": deviceToken() } : {}),
           ...clientIdentityHeaders(), ...deviceHeaders(), ...enterpriseHeaders(a),
         },
         body: JSON.stringify(body),
@@ -2682,11 +2782,13 @@ const statusText = (n) => STATUS_TEXT[n] || `HTTP ${n}`
 // claim refused 401 while the credits still read may be), and the client
 // identity is the app's on every request it makes.
 function meterAsked(site, a, path, body = {}, signal = AbortSignal.timeout(20000)) {
+  const token = deviceToken()
   return fetch(endpointOf(site, a) + path, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json", "User-Agent": "WorkBuddy/" + site.app,
       Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "", "X-Domain": domainOf(site, a), "X-Product": "SaaS",
-      "X-IDE-Type": "WorkBuddy", ...clientIdentityHeaders(), ...deviceHeaders(), ...enterpriseHeaders(a) },
+      "X-IDE-Type": "WorkBuddy", ...(token ? { "X-Device-Token": token } : {}),
+      ...clientIdentityHeaders(), ...deviceHeaders(), ...enterpriseHeaders(a) },
     body: JSON.stringify(body),
     signal,
   })
@@ -5309,4 +5411,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, SITES, renewing, renewed, seenIdentities, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_ESTIMATED_WINDOWS, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, traceHeaders, cacheRetention, withCacheRetention, withReasoningSummary, cachedQimei36, DEVICE_CHANNEL_ID }
+export const _internal = { replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, SITES, renewing, renewed, seenIdentities, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_ESTIMATED_WINDOWS, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, withCacheRetention, withReasoningSummary, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS }

@@ -85,6 +85,15 @@ test("names the device as the app's auth-state provider does", async () => {
   if (list !== null) expect(JSON.parse(list)).toEqual({ qimei36: expect.any(String) })
 })
 
+test("sends the TuringShield device token the app's check-in carries", async () => {
+  // the app asks its own N-API bridge for this one, in a child node; a host
+  // that already has it names it here, which is the shape that is checked.
+  // No token is asserted when none is named: a machine with the app installed
+  // and MAGPIE_WORKBUDDY_DIR set gets a real one from its own bridge.
+  const { headers } = await ask(chat(), { env: { MAGPIE_WORKBUDDY_DEVICE_TOKEN: "v3:token-from-the-test" } })
+  expect(headers.get("x-device-token")).toBe("v3:token-from-the-test")
+})
+
 test("asks for the long cache window, and the caller's own is kept", async () => {
   expect((await ask(chat())).body.cache_retention).toBe("long")
   expect((await ask(chat({ cache_retention: "short" }))).body.cache_retention).toBe("short")
