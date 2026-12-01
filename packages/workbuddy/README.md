@@ -353,11 +353,24 @@ every request — a chat, `/v3/config`, the billing meter, the report:
   is on (`injectReasoningSummaryIfNeeded`). A value the caller named is never
   rewritten, and a Claude model on Messages goes as the agent sent it.
 
-Still not sent: `X-Device-Token`, the TuringShield token the desktop gets from
-its native SDK before a prompt, and which its check-in attaches
-(`getCheckinRequestHeaders`). An install's copy is the app's own module, so a
-check-in that is turned away while the credits still read may be that missing
-token rather than the account — worth knowing before calling it ineligible.
+- **`X-Device-Token`** (since 0.2.39) — the TuringShield token the desktop app
+  asks its own N-API bridge for before a prompt (`turing-sdk.js`:
+  `configure(channelId, productName, productVersion)`, then
+  `fetchDeviceToken`), and the one its check-in attaches by name
+  (`getCheckinRequestHeaders`). 5.11.3's `product.json` names channelId
+  `109144`; the token lasts five minutes and is asked for again after that,
+  as the app refreshes its own. It is asked for in a **child node** running
+  the app's own bridge rather than loaded here — a native DLL has no business
+  in the host's process, and a crash there must not take a chat with it — so
+  it appears from the second request on, the first travelling without it the
+  way a chat the app sends before its SDK answered does.
+  `MAGPIE_WORKBUDDY_DEVICE_TOKEN` names one outright. Needs
+  `MAGPIE_WORKBUDDY_DIR`: without the app there is no bridge to ask.
+
+A claim WorkBuddy answers 401 while the account's credits still read was, until
+0.2.39, called `ineligible` — "that check-in takes WorkBuddy's own app". With
+the device token on the claim that reading is no longer the only one: read the
+account's own usage before calling it ineligible.
 
 ## Models
 
