@@ -1,0 +1,114 @@
+// What a request says about the client that made it, as WorkBuddy's desktop app
+// says it (5.11.3, read 2026-12-01): the app's client identity
+// (client-identity.js: X-Client-Product/Platform/Version), the gateway's own
+// two (applyGatewayHeaders: x-codebuddy-request, X-Model-ID) with the trace it
+// carries (applyTraceHeaders), the device its auth-state provider adds
+// (WorkbuddyAuthStateHeaderProvider: X-Custom-Channel-Id, X-Device-Id-List),
+// and the two fields its model requests carry in the body
+// (resolveCacheRetention's cache_retention, injectReasoningSummaryIfNeeded's
+// reasoning_summary). A request without them is a request no desktop app made.
+import { afterEach, expect, test } from "bun:test"
+import { gunzipSync } from "node:zlib"
+import { WorkBuddyAuthPlugin, _internal } from "./index.mjs"
+
+const { SITES, DEVICE_CHANNEL_ID, cacheRetention } = _internal
+const app = SITES.workbuddy.app
+const real = globalThis.fetch
+afterEach(() => (globalThis.fetch = real))
+
+// ask sends one chat as magpie's host does, and reads back what WorkBuddy was
+// sent. Nothing leaves the machine: the only fetch is the fake one.
+async function ask(body, { url = "https://copilot.tencent.com/v2/chat/completions", model = body.model, env = {} } = {}) {
+  const sent = []
+  globalThis.fetch = async (u, init) => {
+    sent.push({ headers: new Headers(init?.headers), body: init?.body })
+    return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
+  }
+  const saved = {}
+  for (const [k, v] of Object.entries(env)) {
+    saved[k] = process.env[k]
+    process.env[k] = v
+  }
+  try {
+    const hooks = await WorkBuddyAuthPlugin({ client: {} })
+    const out = { headers: {} }
+    await hooks["chat.headers"]({ sessionID: "ses_fingerprint", model: { providerID: "workbuddy", id: model }, provider: { info: { id: "workbuddy" } } }, out)
+    const l = await hooks.auth.loader(async () => ({ type: "oauth", access: "tok", uid: "u1", expires: Date.now() + 3600_000 }))
+    await l.fetch(url, { method: "POST", headers: new Headers(out.headers), body: JSON.stringify(body) })
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    globalThis.fetch = real
+  }
+  const last = sent.at(-1)
+  const raw = last.body
+  const text = typeof raw === "string" ? raw : gunzipSync(Buffer.from(raw)).toString("utf8")
+  return { headers: last.headers, body: JSON.parse(text) }
+}
+
+const chat = (extra = {}) => ({ model: "glm-5.3", stream: true, messages: [{ role: "user", content: "hi" }], ...extra })
+
+test("carries the desktop app's client identity", async () => {
+  const { headers } = await ask(chat())
+  expect(headers.get("x-client-product")).toBe("workbuddy-desktop")
+  // the app's own word for the platform; a platform it has none for sends none
+  const platform = { darwin: "macos", win32: "windows", linux: "linux" }[process.platform]
+  expect(headers.get("x-client-platform")).toBe(platform ?? null)
+  expect(headers.get("x-client-version")).toBe(app)
+})
+
+test("asks as the gateway does: x-codebuddy-request, X-Model-ID and one trace", async () => {
+  const { headers } = await ask(chat())
+  expect(headers.get("x-codebuddy-request")).toBe("1")
+  expect(headers.get("x-model-id")).toBe("glm-5.3")
+  const traceparent = headers.get("traceparent")
+  expect(traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
+  const trace = traceparent.split("-")[1]
+  const span = traceparent.split("-")[2]
+  expect(headers.get("x-b3-traceid")).toBe(trace)
+  expect(headers.get("x-b3-spanid")).toBe(span)
+  expect(headers.get("x-b3-sampled")).toBe("1")
+  expect(headers.get("x-trace-id")).toBe(trace)
+  // b3 is the traceparent's ids with the sampled flag before the parent span
+  expect(headers.get("b3").split("-")[0]).toBe(trace)
+  expect(headers.get("b3").split("-")[1]).toBe(span)
+})
+
+test("names the device as the app's auth-state provider does", async () => {
+  const { headers } = await ask(chat())
+  expect(headers.get("x-custom-channel-id")).toBe(DEVICE_CHANNEL_ID)
+  const list = headers.get("x-device-id-list")
+  // the app omits the list when its SDK gave nothing; when it is there it is
+  // the provider's own JSON
+  if (list !== null) expect(JSON.parse(list)).toEqual({ qimei36: expect.any(String) })
+})
+
+test("asks for the long cache window, and the caller's own is kept", async () => {
+  expect((await ask(chat())).body.cache_retention).toBe("long")
+  expect((await ask(chat({ cache_retention: "short" }))).body.cache_retention).toBe("short")
+  // the CLI's own switch, and this package's override
+  expect((await ask(chat(), { env: { CODEBUDDY_DISABLE_PROMPT_CACHING_1H: "1" } })).body.cache_retention).toBe("short")
+})
+
+test("asks for a thinking summary only on a chat that thinks", async () => {
+  // a chat that names its effort is the one whose thinking is on
+  expect((await ask(chat({ reasoning_effort: "high" }))).body.reasoning_summary).toBe("auto")
+  // one that names none is left as it came
+  expect((await ask(chat())).body.reasoning_summary).toBeUndefined()
+  // and a caller's own summary is never rewritten
+  expect((await ask(chat({ reasoning_effort: "high", reasoning_summary: "detailed" }))).body.reasoning_summary).toBe("detailed")
+})
+
+test("a Claude model on Messages goes as the agent sent it", async () => {
+  const { headers, body } = await ask(chat(), { url: "https://copilot.tencent.com/v1/messages", model: "claude-opus-5.5" })
+  expect(body.cache_retention).toBeUndefined()
+  expect(body.reasoning_summary).toBeUndefined()
+  // the gateway's headers are the request's, not the body's
+  expect(headers.get("x-codebuddy-request")).toBe("1")
+})
+
+test("the cache window is the CLI's own default", () => {
+  expect(cacheRetention()).toBe("long")
+})
