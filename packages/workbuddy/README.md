@@ -320,6 +320,45 @@ space around it no longer lets it through. It also puts `"tool_calls": []` on
 every delta; since 0.2.6 only a list with a call in it lets the reply
 through as it came.
 
+## The client's fingerprint (since 0.2.38)
+
+A request is only WorkBuddy's own client's if it says what that client says.
+Read off the installed app (WorkBuddy 5.11.3, 2026-12-01), these now go on
+every request — a chat, `/v3/config`, the billing meter, the report:
+
+- **`X-Client-Product`, `X-Client-Platform`, `X-Client-Version`** — the app's
+  own client identity (`client-identity.js`): `workbuddy-desktop`, its word
+  for the OS (`macos`/`windows`/`linux`), and the app version the plugin
+  already reads for its `User-Agent`. A value the app would refuse as a
+  header is dropped, not reshaped.
+- **`x-codebuddy-request: 1`**, **`X-Model-ID`** (the chat's model), and one
+  trace per request — `traceparent`, its `b3` spelling, `X-B3-TraceId`,
+  `X-B3-SpanId`, `X-B3-Sampled`, `X-Trace-ID`. This is the gateway's own
+  (`applyGatewayHeaders` + `applyTraceHeaders`).
+- **`X-Custom-Channel-Id: unknown`** and **`X-Device-Id-List`** — the device
+  the app's auth-state provider adds
+  (`WorkbuddyAuthStateHeaderProvider`). The list is
+  `{"qimei36":"…"}` built from the app's **own** device id: read from the
+  cache the app keeps (`~/.workbuddy/qimei-cache.json`, read only — the
+  file is never written), else computed through the app's own SDK
+  (`koffi` → `resources/qimei.dll`, win32 key `0WIN070JLSH64IEE`) when
+  `MAGPIE_WORKBUDDY_DIR` points at an install. `MAGPIE_WORKBUDDY_DEVICE_ID`
+  names one outright. With no id known the list is left out, as the app's
+  provider leaves it out — and as the app logs, any feature that attributes
+  by device then goes unattributed.
+- In the body, on a chat only: **`cache_retention`** (`"long"`, the CLI's own
+  window, or `"short"` with `CODEBUDDY_DISABLE_PROMPT_CACHING_1H`;
+  `MAGPIE_WORKBUDDY_CACHE_RETENTION` overrides) and **`reasoning_summary:
+  "auto"`** on a chat that names an effort, which is the one whose thinking
+  is on (`injectReasoningSummaryIfNeeded`). A value the caller named is never
+  rewritten, and a Claude model on Messages goes as the agent sent it.
+
+Still not sent: `X-Device-Token`, the TuringShield token the desktop gets from
+its native SDK before a prompt, and which its check-in attaches
+(`getCheckinRequestHeaders`). An install's copy is the app's own module, so a
+check-in that is turned away while the credits still read may be that missing
+token rather than the account — worth knowing before calling it ineligible.
+
 ## Models
 
 When you are signed in, the models are the ones WorkBuddy's product config
