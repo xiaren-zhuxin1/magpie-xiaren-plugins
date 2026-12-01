@@ -11,6 +11,7 @@
 
 import { createHash, randomBytes } from "node:crypto"
 import { closeSync, createReadStream, openSync, readFileSync, readdirSync, readSync, statSync } from "node:fs"
+import { createRequire } from "node:module"
 import { arch, cpus, homedir, hostname, release, totalmem, userInfo } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { createGunzip, gzipSync } from "node:zlib"
@@ -120,6 +121,155 @@ const PRIVATE_DATA_ENV = "MAGPIE_WORKBUDDY_PRIVATE_DATA"
 function privateDataFlag() {
   const v = String(process.env[PRIVATE_DATA_ENV] ?? "").trim().toLowerCase()
   return v === "true" || v === "false" ? v : "false"
+}
+
+// The client identity WorkBuddy's desktop app puts on the requests it makes
+// itself (client-identity.js, read on 5.11.3, 2026-12-01): X-Client-Product is
+// "workbuddy-desktop" unless the app names another, X-Client-Platform is its
+// own word for the OS ("macos" | "windows" | "linux"), and X-Client-Version is
+// the app's version. A value the app's toSafeHeaderValue would refuse (a
+// space, a separator) is dropped rather than sent in another shape.
+const CLIENT_PRODUCT = "workbuddy-desktop"
+const CLIENT_PLATFORMS = { darwin: "macos", win32: "windows", linux: "linux" }
+
+function safeHeaderValue(v) {
+  const s = String(v ?? "").trim()
+  return s && /^[\x20-\x7E]+$/.test(s) && !/[;,()<>@:\\"[\]?={}]/.test(s) ? s.replace(/\s+/g, "-") : ""
+}
+
+function clientIdentityHeaders() {
+  const out = { "X-Client-Product": CLIENT_PRODUCT }
+  const platform = CLIENT_PLATFORMS[process.platform]
+  if (platform) out["X-Client-Platform"] = platform
+  const version = safeHeaderValue(appVersion())
+  if (version) out["X-Client-Version"] = version
+  return out
+}
+
+// X-Device-Id-List and X-Custom-Channel-Id are what WorkBuddy's desktop app
+// adds from its auth-state provider (WorkbuddyAuthStateHeaderProvider, 5.11.3):
+// the channel id is the literal "unknown", and the device list is
+// JSON.stringify({ qimei36 }) when the app's own QIMEI SDK answered — the
+// provider leaves it out, and logs that incentive-ad attribution then fails,
+// when the SDK gives nothing. The id is the app's own: read from the cache the
+// app keeps (~/.workbuddy/qimei-cache.json, read only, never written here),
+// else computed through the app's own SDK (koffi → resources/qimei.dll, the
+// "0WIN070JLSH64IEE" win32 key its product.json names) when
+// MAGPIE_WORKBUDDY_DIR points at an install. MAGPIE_WORKBUDDY_DEVICE_ID names
+// one outright, for a host that has neither.
+const DEVICE_ID_ENV = "MAGPIE_WORKBUDDY_DEVICE_ID"
+const DEVICE_CHANNEL_ID = "unknown"
+const QIMEI_APP_KEY = { darwin: "0MAC070JLSCWV1CM", win32: "0WIN070JLSH64IEE" }
+const device = { id: undefined, started: false }
+
+const qimeiCacheFile = () => join(homedir(), ".workbuddy", "qimei-cache.json")
+
+function cachedQimei36() {
+  try {
+    const parsed = JSON.parse(readFileSync(qimeiCacheFile(), "utf8"))
+    return typeof parsed?.qimei36 === "string" && parsed.qimei36.trim() ? parsed.qimei36.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function qimeiAppKey(dir) {
+  const product = readPackageJson(join(dir, "resources", "app.asar.unpacked", "cli", "product.json"))
+  const named = product?.config?.qimei36AppKey?.[process.platform]
+  const key = typeof named === "string" && named.trim() ? named.trim() : QIMEI_APP_KEY[process.platform] ?? ""
+  return key
+}
+
+// startQimei resolves the id once, off the request's way: a request that goes
+// out before it settles travels without the header, as a chat WorkBuddy's own
+// client sends before its SDK answered does.
+function startQimei() {
+  if (device.started) return
+  device.started = true
+  const given = String(process.env[DEVICE_ID_ENV] ?? "").trim()
+  if (given) {
+    device.id = given
+    return
+  }
+  const cached = cachedQimei36()
+  if (cached) {
+    device.id = cached
+    return
+  }
+  const dir = workbuddyDir()
+  const appKey = dir ? qimeiAppKey(dir) : ""
+  if (!dir || !appKey) return
+  const entry = join(dir, "resources", "app.asar.unpacked", "node_modules", "@tencent", "qimei-node", "src",
+    process.platform === "win32" ? "win" : "mac", "index.js")
+  try {
+    const loaded = createRequire(import.meta.url)(entry)
+    const Qimei = loaded?.default ?? loaded
+    const sdk = new Qimei({ appKey, dllPath: join(dir, "resources", "qimei.dll"), appVersion: appVersion() })
+    Promise.resolve(sdk.getQimei36())
+      .then((id) => {
+        const value = typeof id === "string" ? id.trim() : ""
+        if (value) device.id = value
+      })
+      .catch(() => {})
+  } catch {
+    // no SDK to ask here (another platform, an install without it): no header
+  }
+}
+
+// deviceHeaders is the auth-state provider's two headers, the device list
+// present only once an id is known.
+function deviceHeaders() {
+  startQimei()
+  const out = { "X-Custom-Channel-Id": DEVICE_CHANNEL_ID }
+  if (device.id) out["X-Device-Id-List"] = JSON.stringify({ qimei36: device.id })
+  return out
+}
+
+// traceHeaders is the correlation WorkBuddy's own gateway requests carry
+// (applyTraceHeaders, 5.11.3): one trace id per request, in a W3C traceparent,
+// its b3 spelling, the three X-B3 headers and X-Trace-ID.
+function traceHeaders() {
+  const trace = randomBytes(16).toString("hex")
+  const span = randomBytes(8).toString("hex")
+  return {
+    traceparent: `00-${trace}-${span}-01`,
+    b3: `${trace}-${span}-1-${randomBytes(8).toString("hex")}`,
+    "X-B3-TraceId": trace,
+    "X-B3-SpanId": span,
+    "X-B3-Sampled": "1",
+    "X-Trace-ID": trace,
+  }
+}
+
+// cache_retention is the prompt-cache window a WorkBuddy client asks its
+// gateway for (resolveCacheRetention, 5.11.3): "long" unless the CLI's
+// CODEBUDDY_DISABLE_PROMPT_CACHING_1H is set, then "short"; a session latches
+// the first one it sent. MAGPIE_WORKBUDDY_CACHE_RETENTION overrides either way.
+const CACHE_RETENTION_ENV = "MAGPIE_WORKBUDDY_CACHE_RETENTION"
+const CACHE_OFF_ENV = "CODEBUDDY_DISABLE_PROMPT_CACHING_1H"
+
+function cacheRetention() {
+  const named = String(process.env[CACHE_RETENTION_ENV] ?? "").trim().toLowerCase()
+  if (named === "long" || named === "short") return named
+  const off = String(process.env[CACHE_OFF_ENV] ?? "").trim().toLowerCase()
+  return off === "1" || off === "true" ? "short" : "long"
+}
+
+function withCacheRetention(chat) {
+  if (chat.cache_retention !== undefined) return false
+  chat.cache_retention = cacheRetention()
+  return true
+}
+
+// reasoning_summary is what the CLI adds when thinking is on and the chat asks
+// no summary of its own (injectReasoningSummaryIfNeeded, 5.11.3): "auto". A
+// chat that names an effort is the one whose thinking is on — the effort set
+// from the model's default below, or the caller's own; one that names none is
+// left as it came.
+function withReasoningSummary(chat) {
+  if (chat.reasoning_summary !== undefined || !namesEffort(chat)) return false
+  chat.reasoning_summary = "auto"
+  return true
 }
 
 const SITES = {
@@ -515,6 +665,10 @@ function sign(site, a, headers) {
   // The CLI's chat carries this too: "false" while model optimization is on,
   // which is the default on a personal account (see privateDataFlag).
   headers.set("X-Private-Data", privateDataFlag())
+  // the app's own client identity and device (see clientIdentityHeaders and
+  // deviceHeaders): both builds send them from providers, not per endpoint
+  for (const [k, v] of Object.entries(clientIdentityHeaders())) headers.set(k, v)
+  for (const [k, v] of Object.entries(deviceHeaders())) headers.set(k, v)
   for (const [k, v] of Object.entries(enterpriseHeaders(a))) headers.set(k, v)
 }
 
@@ -545,10 +699,17 @@ const SDK_ARCH = { x64: "x64", arm64: "arm64", arm: "arm", ia32: "x32", x32: "x3
 // `X-Stainless-Timeout`: a request with no signal of its own is bounded by it.
 const STAINLESS_TIMEOUT_S = 1200
 
-function chatHeaders(site, headers) {
+function chatHeaders(site, headers, model) {
   headers.set("X-Agent-Type", "main")
   if (site.runtime) headers.set("X-Agent-Runtime", site.runtime)
   else headers.delete("X-Agent-Runtime")
+  // the gateway's own two, as its model requests carry them (applyGatewayHeaders
+  // and the model header it fills in, 5.11.3): every request asks as a gateway
+  // client, and X-Model-ID names the model it is for when one is known
+  headers.set("x-codebuddy-request", "1")
+  if (typeof model === "string" && model.trim()) headers.set("X-Model-ID", model)
+  else headers.delete("X-Model-ID")
+  for (const [k, v] of Object.entries(traceHeaders())) headers.set(k, v)
   headers.set("Accept", "application/json")
   headers.set("X-Stainless-Retry-Count", "0")
   headers.set("X-Stainless-Timeout", String(STAINLESS_TIMEOUT_S))
@@ -1859,7 +2020,8 @@ async function sendReports(site, a, bodies) {
         headers: {
           Accept: "application/json, text/plain, */*", "Content-Type": "application/json", "User-Agent": cliAgent(site),
           "X-Request-ID": hex(), "X-Product": "SaaS", Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "",
-          "X-Domain": domainOf(site, a), "X-Requested-With": "XMLHttpRequest", ...enterpriseHeaders(a),
+          "X-Domain": domainOf(site, a), "X-Requested-With": "XMLHttpRequest",
+          ...clientIdentityHeaders(), ...deviceHeaders(), ...enterpriseHeaders(a),
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(15000),
@@ -2513,13 +2675,18 @@ const STATUS_TEXT = {
 }
 const statusText = (n) => STATUS_TEXT[n] || `HTTP ${n}`
 
-// meterAsked is the billing API's reply to path, asked with a's sign-in.
+// meterAsked is the billing API's reply to path, asked with a's sign-in. The
+// billing endpoints take the app's device and client identity too: the
+// check-in reads its own answer as the app does (account.js'
+// getCheckinRequestHeaders adds X-Device-Token there, whose absence is what a
+// claim refused 401 while the credits still read may be), and the client
+// identity is the app's on every request it makes.
 function meterAsked(site, a, path, body = {}, signal = AbortSignal.timeout(20000)) {
   return fetch(endpointOf(site, a) + path, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json", "User-Agent": "WorkBuddy/" + site.app,
       Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "", "X-Domain": domainOf(site, a), "X-Product": "SaaS",
-      "X-IDE-Type": "WorkBuddy", ...enterpriseHeaders(a) },
+      "X-IDE-Type": "WorkBuddy", ...clientIdentityHeaders(), ...deviceHeaders(), ...enterpriseHeaders(a) },
     body: JSON.stringify(body),
     signal,
   })
@@ -4722,7 +4889,16 @@ function makePlugin(site) {
             // list to read (effortList) the chat goes as it came
             const completion = !native && isCompletion(req ? req.url : input, chat)
             if (completion && chat && !namesEffort(chat) && withDefaultEffort(chat, await effortList(a))) changed = true
-            chatHeaders(site, headers)
+            // the two fields WorkBuddy's own client adds to a chat it sends:
+            // its cache window and, with thinking on, its summary (see
+            // withCacheRetention and withReasoningSummary). A Claude model on
+            // Messages carries output_config.effort instead and goes as sent.
+            if (completion && chat) {
+              if (withCacheRetention(chat)) changed = true
+              if (withReasoningSummary(chat)) changed = true
+            }
+            const chatModel = chat && typeof chat === "object" && typeof chat.model === "string" ? chat.model : undefined
+            chatHeaders(site, headers, chatModel)
             let who = scopeOf(a)
             let ids = attendChat(headers, chat, session, who)
             // the growth event WorkBuddy AI's client sends with a chat (#691),
@@ -5133,4 +5309,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, SITES, renewing, renewed, seenIdentities, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_ESTIMATED_WINDOWS, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }
+export const _internal = { replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, SITES, renewing, renewed, seenIdentities, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_ESTIMATED_WINDOWS, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, traceHeaders, cacheRetention, withCacheRetention, withReasoningSummary, cachedQimei36, DEVICE_CHANNEL_ID }
