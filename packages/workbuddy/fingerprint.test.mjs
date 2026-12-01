@@ -94,20 +94,44 @@ test("sends the TuringShield device token the app's check-in carries", async () 
   expect(headers.get("x-device-token")).toBe("v3:token-from-the-test")
 })
 
-test("asks for the long cache window, and the caller's own is kept", async () => {
-  expect((await ask(chat())).body.cache_retention).toBe("long")
-  expect((await ask(chat({ cache_retention: "short" }))).body.cache_retention).toBe("short")
-  // the CLI's own switch, and this package's override
-  expect((await ask(chat(), { env: { CODEBUDDY_DISABLE_PROMPT_CACHING_1H: "1" } })).body.cache_retention).toBe("short")
+test("a chat's bytes stay a chat's bytes unless a switch asks for more", async () => {
+  // the body fields are off by default on purpose: a chat is pinned against
+  // 0.1.43 (sent.test.mjs) and a long one is parsed once and never written out
+  // whole (oneparse.test.mjs), so nothing is added unless asked for
+  const plain = await ask(chat())
+  expect(plain.body.cache_retention).toBeUndefined()
+  expect(plain.body.reasoning_summary).toBeUndefined()
 })
 
-test("asks for a thinking summary only on a chat that thinks", async () => {
+test("names the cache window when asked for, and keeps the caller's own", async () => {
+  expect((await ask(chat(), { env: { MAGPIE_WORKBUDDY_CACHE_RETENTION: "long" } })).body.cache_retention).toBe("long")
+  expect((await ask(chat(), { env: { MAGPIE_WORKBUDDY_CACHE_RETENTION: "short" } })).body.cache_retention).toBe("short")
+  // "on" is the CLI's own default: "long", or "short" under its own switch
+  expect((await ask(chat(), { env: { MAGPIE_WORKBUDDY_CACHE_RETENTION: "on" } })).body.cache_retention).toBe("long")
+  expect((await ask(chat(), { env: { MAGPIE_WORKBUDDY_CACHE_RETENTION: "on", CODEBUDDY_DISABLE_PROMPT_CACHING_1H: "1" } })).body.cache_retention).toBe("short")
+  // a caller that named its own is never rewritten
+  expect((await ask(chat({ cache_retention: "short" }), { env: { MAGPIE_WORKBUDDY_CACHE_RETENTION: "long" } })).body.cache_retention).toBe("short")
+})
+
+test("asks for a thinking summary only when asked for, and only on a chat that thinks", async () => {
+  const auto = { MAGPIE_WORKBUDDY_REASONING_SUMMARY: "auto" }
   // a chat that names its effort is the one whose thinking is on
-  expect((await ask(chat({ reasoning_effort: "high" }))).body.reasoning_summary).toBe("auto")
+  expect((await ask(chat({ reasoning_effort: "high" }), { env: auto })).body.reasoning_summary).toBe("auto")
   // one that names none is left as it came
-  expect((await ask(chat())).body.reasoning_summary).toBeUndefined()
+  expect((await ask(chat(), { env: auto })).body.reasoning_summary).toBeUndefined()
   // and a caller's own summary is never rewritten
-  expect((await ask(chat({ reasoning_effort: "high", reasoning_summary: "detailed" }))).body.reasoning_summary).toBe("detailed")
+  expect((await ask(chat({ reasoning_effort: "high", reasoning_summary: "detailed" }), { env: auto })).body.reasoning_summary).toBe("detailed")
+})
+
+test("what the switches add is set in as bytes, not by rewriting the chat", () => {
+  const { withFields } = _internal
+  const body = `{"model": "m",  "messages": [{"role": "user", "content": "x"}]}`
+  // spaced as no JSON.stringify writes it: any rewrite would show
+  expect(withFields(body, { cache_retention: "long" })).toBe(`{"model": "m",  "messages": [{"role": "user", "content": "x"}],"cache_retention":"long"}`)
+  // an empty object takes its fields without a stray comma
+  expect(withFields("{}", { cache_retention: "long" })).toBe(`{"cache_retention":"long"}`)
+  // nothing asked for, nothing added
+  expect(withFields(body, {})).toBe(body)
 })
 
 test("a Claude model on Messages goes as the agent sent it", async () => {
@@ -118,6 +142,7 @@ test("a Claude model on Messages goes as the agent sent it", async () => {
   expect(headers.get("x-codebuddy-request")).toBe("1")
 })
 
-test("the cache window is the CLI's own default", () => {
-  expect(cacheRetention()).toBe("long")
+test("the cache window is off unless a switch names one", () => {
+  // unset is the default: nothing added (see the byte tests above)
+  expect(cacheRetention()).toBe("")
 })

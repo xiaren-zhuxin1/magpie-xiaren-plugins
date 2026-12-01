@@ -346,12 +346,19 @@ every request — a chat, `/v3/config`, the billing meter, the report:
   names one outright. With no id known the list is left out, as the app's
   provider leaves it out — and as the app logs, any feature that attributes
   by device then goes unattributed.
-- In the body, on a chat only: **`cache_retention`** (`"long"`, the CLI's own
-  window, or `"short"` with `CODEBUDDY_DISABLE_PROMPT_CACHING_1H`;
-  `MAGPIE_WORKBUDDY_CACHE_RETENTION` overrides) and **`reasoning_summary:
-  "auto"`** on a chat that names an effort, which is the one whose thinking
-  is on (`injectReasoningSummaryIfNeeded`). A value the caller named is never
-  rewritten, and a Claude model on Messages goes as the agent sent it.
+- In the body, on a chat only, and **off by default**: **`cache_retention`**
+  and **`reasoning_summary: "auto"`** — what WorkBuddy's own client adds
+  (`resolveCacheRetention`, `injectReasoningSummaryIfNeeded`). They are off
+  because a chat's bytes are pinned against 0.1.43 (`sent.test.mjs`) and a
+  long one is parsed once and never written out whole (`oneparse.test.mjs`,
+  plugins#461); a body field added by default rewrites every chat. Ask for
+  them with `MAGPIE_WORKBUDDY_CACHE_RETENTION` = `long` / `short` (or `on`
+  for the CLI's own default: `long`, `short` under its
+  `CODEBUDDY_DISABLE_PROMPT_CACHING_1H`), and
+  `MAGPIE_WORKBUDDY_REASONING_SUMMARY` = `auto`. They then go in **as bytes**,
+  before the object's closing brace, so the one-parse rule still holds. A
+  value the caller named is never rewritten, and a Claude model on Messages
+  goes as the agent sent it.
 
 - **`X-Device-Token`** (since 0.2.39) — the TuringShield token the desktop app
   asks its own N-API bridge for before a prompt (`turing-sdk.js`:

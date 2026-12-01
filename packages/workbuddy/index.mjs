@@ -338,35 +338,59 @@ function traceHeaders() {
   }
 }
 
-// cache_retention is the prompt-cache window a WorkBuddy client asks its
-// gateway for (resolveCacheRetention, 5.11.3): "long" unless the CLI's
-// CODEBUDDY_DISABLE_PROMPT_CACHING_1H is set, then "short"; a session latches
-// the first one it sent. MAGPIE_WORKBUDDY_CACHE_RETENTION overrides either way.
+// cache_retention and reasoning_summary are the two fields WorkBuddy's own
+// client adds to a chat it sends (resolveCacheRetention;
+// injectReasoningSummaryIfNeeded, 5.11.3): the prompt-cache window, "long"
+// unless the CLI's CODEBUDDY_DISABLE_PROMPT_CACHING_1H says "short", and
+// "auto" for a chat whose thinking is on. Both are OFF here by default, and
+// deliberately: a chat's bytes are pinned against 0.1.43 (sent.test.mjs) and a
+// long one is parsed once and never written out whole (oneparse.test.mjs,
+// plugins#461), so a body field added by default rewrites every chat. Set
+// MAGPIE_WORKBUDDY_CACHE_RETENTION to long|short (or on) and
+// MAGPIE_WORKBUDDY_REASONING_SUMMARY to auto to send them; they then go in as
+// bytes, before the object's closing brace, so the one-parse rule holds.
 const CACHE_RETENTION_ENV = "MAGPIE_WORKBUDDY_CACHE_RETENTION"
+const REASONING_SUMMARY_ENV = "MAGPIE_WORKBUDDY_REASONING_SUMMARY"
 const CACHE_OFF_ENV = "CODEBUDDY_DISABLE_PROMPT_CACHING_1H"
 
+// cacheRetention is the window to name, "" when the switch is off: the value
+// named, or the CLI's own default when it says "on".
 function cacheRetention() {
   const named = String(process.env[CACHE_RETENTION_ENV] ?? "").trim().toLowerCase()
   if (named === "long" || named === "short") return named
+  if (named !== "on" && named !== "1" && named !== "true") return ""
   const off = String(process.env[CACHE_OFF_ENV] ?? "").trim().toLowerCase()
   return off === "1" || off === "true" ? "short" : "long"
 }
 
-function withCacheRetention(chat) {
-  if (chat.cache_retention !== undefined) return false
-  chat.cache_retention = cacheRetention()
-  return true
+// bodyFields is what the two switches ask to add to a chat, and nothing when
+// they are off, the caller named its own, or the chat names no effort to
+// summarise.
+function bodyFields(chat) {
+  const out = {}
+  if (!chat || typeof chat !== "object") return out
+  if (chat.cache_retention === undefined) {
+    const retain = cacheRetention()
+    if (retain) out.cache_retention = retain
+  }
+  if (chat.reasoning_summary === undefined && namesEffort(chat) && String(process.env[REASONING_SUMMARY_ENV] ?? "").trim().toLowerCase() === "auto") {
+    out.reasoning_summary = "auto"
+  }
+  return out
 }
 
-// reasoning_summary is what the CLI adds when thinking is on and the chat asks
-// no summary of its own (injectReasoningSummaryIfNeeded, 5.11.3): "auto". A
-// chat that names an effort is the one whose thinking is on — the effort set
-// from the model's default below, or the caller's own; one that names none is
-// left as it came.
-function withReasoningSummary(chat) {
-  if (chat.reasoning_summary !== undefined || !namesEffort(chat)) return false
-  chat.reasoning_summary = "auto"
-  return true
+// withFields is a chat body, as text, with fields set as its last ones and
+// every byte it had kept: they go in before the object's closing brace, as
+// withVars sets extra_vars, so a long chat is still read once and never
+// written out whole for them.
+function withFields(body, fields) {
+  const keys = Object.keys(fields)
+  if (typeof body !== "string" || !keys.length) return body
+  const i = body.lastIndexOf("}")
+  if (i < 0) return body
+  const open = /\{\s*$/.test(body.slice(0, i))
+  const tail = keys.map((k) => JSON.stringify(k) + ":" + JSON.stringify(fields[k])).join(",")
+  return body.slice(0, i) + (open ? "" : ",") + tail + "}" + body.slice(i + 1)
 }
 
 const SITES = {
@@ -4991,14 +5015,6 @@ function makePlugin(site) {
             // list to read (effortList) the chat goes as it came
             const completion = !native && isCompletion(req ? req.url : input, chat)
             if (completion && chat && !namesEffort(chat) && withDefaultEffort(chat, await effortList(a))) changed = true
-            // the two fields WorkBuddy's own client adds to a chat it sends:
-            // its cache window and, with thinking on, its summary (see
-            // withCacheRetention and withReasoningSummary). A Claude model on
-            // Messages carries output_config.effort instead and goes as sent.
-            if (completion && chat) {
-              if (withCacheRetention(chat)) changed = true
-              if (withReasoningSummary(chat)) changed = true
-            }
             const chatModel = chat && typeof chat === "object" && typeof chat.model === "string" ? chat.model : undefined
             chatHeaders(site, headers, chatModel)
             let who = scopeOf(a)
@@ -5097,6 +5113,10 @@ function makePlugin(site) {
             if (!native && endsAfterTools.has(model) && replyAfterToolsOn(chat)) changed = true
             if (changed) body = JSON.stringify(chat)
             else if (grownFor) body = withVars(body, chat.extra_vars)
+            // the two fields the switches ask for go in as bytes (bodyFields,
+            // withFields): never by rewriting the chat, which a long session
+            // may not afford (plugins#461)
+            if (!native) body = withFields(body, bodyFields(chat))
             chat = null
             let res = await send(body)
             // a signature WorkBuddy's own signing didn't make — a session
@@ -5411,4 +5431,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, SITES, renewing, renewed, seenIdentities, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_ESTIMATED_WINDOWS, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, withCacheRetention, withReasoningSummary, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS }
+export const _internal = { replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, SITES, renewing, renewed, seenIdentities, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_ESTIMATED_WINDOWS, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, withVars, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS }
