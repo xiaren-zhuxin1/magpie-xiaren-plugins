@@ -520,3 +520,17 @@ publish (npm plans to end that in January 2027).
 
 A pull request's `on-npm` check notes any package not on npm yet. It is
 not a reason to hold the merge.
+
+### Release tags
+
+Every iteration is tagged before it is merged to `main`: the tag pins what
+shipped, the merge brings it to the line afterwards.
+
+- One per package that moved, `<package>-v<version>` — `codearts-v0.3.30`,
+  `workbuddy-v0.2.40` — an annotated tag whose message says what that
+  version changed.
+- One for the whole tree, `release-YYYYMMDD`, on the same commit: every
+  package's version as it stood that day.
+
+A branch that has served its purpose stays: the branch records the work, the
+tag records the release.
