@@ -4564,6 +4564,73 @@ function namesEffort(chat) {
   return chat.reasoning_effort !== undefined || (!!chat.reasoning && typeof chat.reasoning === "object" && chat.reasoning.effort !== undefined)
 }
 
+// The enterprise's own custom-model policy: whether a member may use the
+// enterprise's models at all — the "custom:<name>|<name>" ones this package
+// lists after the plan's. WorkBuddy's CLI asks
+// GET /v2/enterprises/<id>/member-custom-model-policy/user-check with a 1.5s
+// timeout (EnterpriseCustomModelPolicyServiceImpl, 5.11.3) and takes the
+// models out of its list when the answer says no: `{allowed, mode,
+// policy_mode, reason}` inside the usual `{code, msg, data}` envelope, where
+// reason "INVALID_MODE" is a no whatever `allowed` says. It caches an answer
+// for five minutes, and a failed ask keeps the models (fail-open) for thirty
+// seconds; a 401 reads as allowed. Only an enterprise account has one, and
+// only while the config turns the feature on
+// (productFeatures.EnableEnterpriseCustomModelPolicy) — an absent flag is no
+// filtering at all, as the CLI's own gate reads it.
+const POLICY_TTL_MS = 5 * 60 * 1000
+const POLICY_FAIL_OPEN_MS = 30 * 1000
+const POLICY_ASK_MS = 1500
+const policies = new Map()
+
+const policyKey = (site, a) => `${site.id}|${a?.enterpriseId ?? ""}|${a?.uid ?? ""}`
+
+// customModelPolicy is the answer for this account, from the cache when it is
+// still good: { allowed, reason, failOpen }.
+async function customModelPolicy(site, a) {
+  const key = policyKey(site, a)
+  const hit = policies.get(key)
+  if (hit && Date.now() - hit.at < (hit.failOpen ? POLICY_FAIL_OPEN_MS : POLICY_TTL_MS)) return hit
+  const keep = (reason, failOpen) => ({ allowed: true, reason, failOpen })
+  let told = keep()
+  if (a?.enterpriseId) {
+    const headers = new Headers()
+    sign(site, a, headers)
+    headers.set("Accept", "application/json")
+    const path = `/v2/enterprises/${encodeURIComponent(a.enterpriseId)}/member-custom-model-policy/user-check`
+    try {
+      const res = await fetch(endpointOf(site, a) + path, { headers, signal: AbortSignal.timeout(POLICY_ASK_MS) })
+      if (res.status === 401) told = keep("unauthorized", false)
+      else if (!res.ok) told = keep(`HTTP ${res.status}`, true)
+      else {
+        const env = await res.json().catch(() => null)
+        const data = env && typeof env === "object" && env.data && typeof env.data === "object" ? env.data : env
+        if (env && typeof env.code === "number" && env.code !== 0) told = keep(`code ${env.code}`, true)
+        else if (!data || typeof data.allowed !== "boolean") told = keep("no answer shape", true)
+        else {
+          const reason = typeof data.reason === "string" ? data.reason : undefined
+          told = { allowed: data.allowed === true && reason !== "INVALID_MODE", reason, failOpen: false }
+        }
+      }
+    } catch (e) {
+      const why = e?.name === "TimeoutError" || e?.name === "AbortError" ? "timed out" : String(e?.message ?? e)
+      told = keep(why, true)
+    }
+  }
+  const out = { ...told, at: Date.now() }
+  if (policies.size > 64) policies.clear()
+  policies.set(key, out)
+  return out
+}
+
+// mayUseCustomModels is the answer for a list's enterprise models: a personal
+// account has none to filter, and the feature turned off (or absent from the
+// config) is no filtering, as the CLI's own gate reads it.
+async function mayUseCustomModels(site, a, cfg) {
+  if (!a?.enterpriseId) return { allowed: true, reason: "personal" }
+  if (cfg?.productFeatures?.EnableEnterpriseCustomModelPolicy !== true) return { allowed: true, reason: "feature off" }
+  return customModelPolicy(site, a)
+}
+
 async function liveModels(site, a) {
   const headers = new Headers()
   sign(site, a, headers)
@@ -4613,7 +4680,12 @@ async function liveModels(site, a) {
   // appends models tagged "custom" or "chat" too; those in a desktop's
   // config are its own local models, with their own url and apiKey, and
   // aren't WorkBuddy's to serve, so they stay out.
-  if (cli) {
+  //
+  // The enterprise may forbid them to this member: that is what the policy
+  // above answers, and the CLI drops them from its list when it says no, so
+  // they are dropped here rather than offered and refused (see
+  // customModelPolicy).
+  if (cli && (await mayUseCustomModels(site, a, cfg)).allowed) {
     for (const d of models) {
       if (typeof d?.id === "string" && d.id.startsWith("custom:") && !seen.has(d.id)) add(d.id, d)
     }
@@ -5431,4 +5503,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, SITES, renewing, renewed, seenIdentities, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_ESTIMATED_WINDOWS, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, withVars, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS }
+export const _internal = { replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, SITES, renewing, renewed, seenIdentities, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_ESTIMATED_WINDOWS, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, withVars, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS }

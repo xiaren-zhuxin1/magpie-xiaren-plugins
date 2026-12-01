@@ -88,6 +88,17 @@ plan's, as WorkBuddy's own client lists them, with their context, output,
 images and efforts; the id goes to WorkBuddy as it is. Before 0.2.28 they
 were left out of the list.
 
+Since 0.2.41 the enterprise's policy on them is asked first: a member the
+enterprise forbids them to keeps the plan's models alone, as WorkBuddy's own
+CLI lists them. The ask is the one that client makes,
+`GET /v2/enterprises/<id>/member-custom-model-policy/user-check`, with its
+1.5-second timeout, five-minute cache and thirty-second fail-open: a policy
+that can't be read keeps the models rather than emptying a list on a slow
+network, and a `reason` of `INVALID_MODE` is a no whatever `allowed` says.
+Only an enterprise account is asked, only while the product config turns
+`EnableEnterpriseCustomModelPolicy` on (an absent flag is no filtering, as
+the CLI reads it), and only when the list is read at all.
+
 Which account a browser sign-in gives is chosen on WorkBuddy's own sign-in
 page. After a phone sign-in it lists the person's accounts (personal, a
 team, 「WorkBuddy 教育公益版」…) and binds the one picked to the sign-in, so
