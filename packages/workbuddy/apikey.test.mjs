@@ -127,7 +127,7 @@ test("models: a ck_ key asks /v3/config with the key's headers, another key asks
   expect(sent[0].headers.get("user-agent")).toBe(
     `WorkBuddy/${_internal.SITES.workbuddy.app} WorkBuddy/${_internal.SITES.workbuddy.app} CLI/${_internal.SITES.workbuddy.cli}`,
   )
-  expect(Object.keys(got)).toEqual(["glm-9"])
+  expect(Object.keys(got)).toEqual(["glm-9", "workbuddy-tts", "workbuddy-transcribe"])
 
   const other = await hooks.provider.models(provider, { auth: { type: "api", key: "sk-something-else" } })
   expect(sent).toHaveLength(1)
