@@ -24,7 +24,7 @@ const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 const EARLY_MS = 2 * 60 * 1000 // a token this close to its end is refreshed before a request
 const LEAD_MS = 10 * 60 * 1000 // and this close, magpie renews it ahead of time (auth.refresh)
 const SIGN_IN_MS = 10 * 60 * 1000 // when the device code gives no end of its own
-const KEEP_RENEWED_MS = 60 * 1000 // how long a saved refresh's result answers for the old token
+const KEEP_RENEWED_MS = 30 * 24 * 3600 * 1000 // how long a refresh's result answers for the token it spent
 const SIGN_SECRET = "I*7Cf%WZ#S&%1RlZJ&C2" // MiniMax Code's request signing (x-signature)
 const NPM = "@ai-sdk/anthropic"
 // the key the Anthropic SDK is given in MiniMax Code: a placeholder, the
@@ -938,10 +938,16 @@ async function answer(res, renewed) {
 // token is never sent twice from here.
 //
 // renewing is each refresh under way, by site and the refresh token it
-// spends; renewed is what each gave, kept a minute once saved so a request
-// that read the old token after the refresh was saved joins it rather than
-// spending the old token again, and kept for good when the save failed:
-// the account's newest tokens are then here only.
+// spends; renewed is what each gave, by the token it spent. A token MiniMax
+// has spent never works again, so what it gave answers for it as long as
+// this process runs (KEEP_RENEWED_MS): a request that read the old token
+// after the refresh was saved joins it rather than spending the old token
+// again, and so does magpie's renewal when the save of what auth.refresh
+// gave never reached the disk. It used to be kept one minute once saved,
+// and magpie's save was taken as made: a write magpie failed (a file
+// another program held on Windows) left the spent token on disk, and the
+// next renewal, a minute or more later, sent it again, and MiniMax's
+// invalid_grant signed the account out (Tiemo404 on X).
 const renewing = new Map()
 const renewed = new Map()
 
@@ -949,14 +955,20 @@ const renewed = new Map()
 function latest(site, a) {
   for (let i = 0; i < 16 && a.refresh; i++) {
     const done = renewed.get(site.id + "\n" + a.refresh)
-    if (!done || (done.saved && Date.now() - done.at >= KEEP_RENEWED_MS)) break
+    if (!done) break
     a = { ...a, ...done.got }
   }
   return a
 }
 
+// forgetOld drops what refreshes gave longer ago than KEEP_RENEWED_MS.
+function forgetOld() {
+  for (const [k, d] of renewed) if (Date.now() - d.at >= KEEP_RENEWED_MS) renewed.delete(k)
+}
+
 // renew spends a's refresh token, once: those who come while it runs wait
-// for it. save keeps what it gave, saying whether it could.
+// for it. save keeps what it gave; one it says failed is marked unsaved,
+// and saved again at the next use (unsavedSince).
 function renew(site, a, save) {
   const key = site.id + "\n" + a.refresh
   let r = renewing.get(key)
@@ -964,10 +976,10 @@ function renew(site, a, save) {
     r = (async () => {
       const t = await refreshToken(site, a.refresh)
       const got = { access: t.access, refresh: t.refresh, expires: t.expires }
-      const done = { got, at: Date.now(), saved: false }
-      renewed.set(key, done)
-      done.saved = await save({ ...a, ...got })
-      done.at = Date.now()
+      forgetOld()
+      const d = { got, at: Date.now() }
+      renewed.set(key, d)
+      if ((await save({ ...a, ...got })) === false) d.unsaved = true
       return got
     })().finally(() => renewing.delete(key))
     renewing.set(key, r)
@@ -975,26 +987,78 @@ function renew(site, a, save) {
   return r
 }
 
+// unsavedSince says a refresh this process made from the stored sign-in a
+// on never reached the store: a holds a refresh token MiniMax has spent.
+function unsavedSince(site, a) {
+  for (let i = 0; i < 16 && a.refresh; i++) {
+    const done = renewed.get(site.id + "\n" + a.refresh)
+    if (!done) return false
+    if (done.unsaved) return true
+    a = { ...a, ...done.got }
+  }
+  return false
+}
+
+// SETTLE_MS are the waits, one after another, for a save another process
+// of magpie's may be making when MiniMax turned a refresh token away as
+// spent: the two spent it at once, and the one MiniMax answered saves what
+// it got a moment after. The account is signed out only once the store
+// still holds the token turned away after them (plugins#1909).
+const SETTLE_MS = [250, 500, 750]
+
+// storedNewer is the sign-in as stored now when it holds a refresh token
+// other than those named (spent ones), waiting SETTLE_MS for one; else
+// undefined.
+async function storedNewer(getAuth, ...spent) {
+  for (const ms of [0, ..._internal.settleMs]) {
+    if (ms) await sleep(ms)
+    const now = await getAuth().catch(() => undefined)
+    if (now?.type === "oauth" && now.refresh && !spent.includes(now.refresh)) return now
+  }
+}
+
 function accountSession(site, client, accountID = site.id) {
+  // save keeps a renewed sign-in, tried three times: MiniMax has spent the
+  // token it replaces, so one that never reaches the store signs the account
+  // out at the next start (plugins#1909). One that fails is said in
+  // magpie's log, and saved again at the account's next use (fresh).
   const save = async (a) => {
-    if (typeof client?.auth?.set !== "function") return false
-    try {
-      await client.auth.set({ path: { id: accountID }, body: a })
-      return true
-    } catch {
-      return false
+    if (typeof client?.auth?.set !== "function") return undefined
+    let why
+    for (let i = 0; i < 3; i++) {
+      if (i) await sleep(100 * i)
+      try {
+        await client.auth.set({ path: { id: accountID }, body: a })
+        return true
+      } catch (e) {
+        why = e
+      }
     }
+    try {
+      await client.app?.log?.({ body: { service: site.id, level: "error", message: `saving the renewed ${site.name} sign-in: ${why?.message ?? why}; tried again at its next use` } })
+    } catch {}
+    return false
   }
 
   // fresh is the account with an access token that isn't about to end,
   // refreshed (and saved) when it is, or when MiniMax turned away the
   // access token rejected and no newer one is had. renewed says the
   // token isn't the one getAuth read: this call or another refreshed it.
-  const fresh = async (getAuth, rejected, again = false) => {
+  const fresh = async (getAuth, rejected, again = 0) => {
     const stored = await getAuth()
     if (stored?.type !== "oauth" || !stored.access) throw new Error(`${site.name} isn't signed in`)
     const a = latest(site, stored)
     const newer = a.access !== stored.access
+    // a refresh whose save failed: saved now, the store still holding the
+    // token it spent
+    if (newer && unsavedSince(site, stored) && (await save({ ...stored, ...a }))) {
+      for (let b = stored, i = 0; i < 16 && b.refresh; i++) {
+        const done = renewed.get(site.id + "\n" + b.refresh)
+        if (!done) break
+        delete done.unsaved
+        b = { ...b, ...done.got }
+      }
+    }
     if (rejected !== undefined && a.access !== rejected) return { a, renewed: true }
     const force = rejected !== undefined
     if (!force && !(a.expires && Date.now() >= a.expires - EARLY_MS)) return { a, renewed: newer }
@@ -1007,9 +1071,11 @@ function accountSession(site, client, accountID = site.id) {
     } catch (e) {
       if (signedOut(e)) {
         // spent by someone else (magpie's renewal, another process of
-        // magpie's), who saved the new one: that one is used
-        const now = again ? undefined : await getAuth().catch(() => undefined)
-        if (now?.type === "oauth" && now.refresh && now.refresh !== a.refresh && now.refresh !== stored.refresh) return fresh(getAuth, rejected, true)
+        // magpie's), who saved the new one, or is saving it: that one is
+        // used. Signed out only when the store still holds the one turned
+        // away (plugins#1909).
+        const now = again < 3 ? await storedNewer(getAuth, a.refresh, stored.refresh) : undefined
+        if (now) return fresh(getAuth, rejected, again + 1)
         throw new SignInExpired(site)
       }
       // passing: the token in hand may still do
@@ -1470,4 +1536,4 @@ export const MiniMaxCodeAuthPlugin = makePlugin(SITES["minimax-code"])
 export const MiniMaxCodeGlobalAuthPlugin = makePlugin(SITES["minimax-code-global"])
 
 // for tests
-export const _internal = { SITES, MODELS, createToolRequest, postTool, makeTokenRequest, parseToolEnvelope, toolHttpError, signed, md5, parseModels, planWindows, membershipOf, usageOf, credits, creditsWindow, ledgerBatches, variants, renewing, renewed, startDevice, pollDevice, checkinOf }
+export const _internal = { settleMs: SETTLE_MS, SITES, MODELS, createToolRequest, postTool, makeTokenRequest, parseToolEnvelope, toolHttpError, signed, md5, parseModels, planWindows, membershipOf, usageOf, credits, creditsWindow, ledgerBatches, variants, renewing, renewed, startDevice, pollDevice, checkinOf }
