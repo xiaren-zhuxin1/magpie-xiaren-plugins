@@ -10,7 +10,7 @@
 // those of its current desktop app (see SITES' app, cli and appName).
 
 import { createHash, randomBytes } from "node:crypto"
-import { execFile } from "node:child_process"
+import { execFile, execFileSync } from "node:child_process"
 import { closeSync, createReadStream, openSync, readFileSync, readdirSync, readSync, statSync } from "node:fs"
 import { createRequire } from "node:module"
 import { arch, cpus, homedir, hostname, release, totalmem, userInfo } from "node:os"
@@ -82,13 +82,13 @@ const AI_MODELS = [
 // versions come from resources/install-manifest.json's appVersion and
 // resources/app.asar.unpacked/cli/package.json's version, and follow an upgrade
 // without editing this file. Either can also be overridden outright. The
-// constants are the last measured values (WorkBuddy 5.11.3, CLI 2.176.0 on
-// 2026-11-18, whose runtime User-Agent reads
-// `WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0`) and answer when nothing is
+// constants are the last measured values (WorkBuddy 5.12.3, CLI 2.181.0 on
+// 2026-12-06, whose runtime User-Agent reads
+// `WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0`) and answer when nothing is
 // configured, which keeps a test or a host without the app deterministic.
 const WORKBUDDY_DIR_ENV = "MAGPIE_WORKBUDDY_DIR"
-const WORKBUDDY_APP_VERSION = "5.11.3"
-const WORKBUDDY_CLI_VERSION = "2.176.0"
+const WORKBUDDY_APP_VERSION = "5.12.3"
+const WORKBUDDY_CLI_VERSION = "2.181.0"
 
 const readPackageJson = (file) => {
   try {
@@ -158,16 +158,18 @@ function clientIdentityHeaders() {
 }
 
 // X-Device-Id-List and X-Custom-Channel-Id are what WorkBuddy's desktop app
-// adds from its auth-state provider (WorkbuddyAuthStateHeaderProvider, 5.11.3):
-// the channel id is the literal "unknown", and the device list is
-// JSON.stringify({ qimei36 }) when the app's own QIMEI SDK answered — the
-// provider leaves it out, and logs that incentive-ad attribution then fails,
-// when the SDK gives nothing. The id is the app's own: read from the cache the
-// app keeps (~/.workbuddy/qimei-cache.json, read only, never written here),
-// else computed through the app's own SDK (koffi → resources/qimei.dll, the
+// adds from its auth-state provider (WorkbuddyAuthStateHeaderProvider, read
+// again on 5.12.3, 2026-12-06): the channel id is the literal "unknown", and
+// the list holds the app's own QIMEI id plus, since 5.12.3, the app-store
+// click id it attributes a download by — {qimei36} and {clickId,
+// mediaCode: "yyb"}, sent when either is there and left out only when both
+// are missing. The QIMEI id is read from the cache the app keeps
+// (~/.workbuddy/qimei-cache.json, read only, never written here), else
+// computed through the app's own SDK (koffi → resources/qimei.dll, the
 // "0WIN070JLSH64IEE" win32 key its product.json names) when
 // MAGPIE_WORKBUDDY_DIR points at an install. MAGPIE_WORKBUDDY_DEVICE_ID names
-// one outright, for a host that has neither.
+// one outright, for a host that has neither. The click id is yybClickId()'s;
+// CODEBUDDY_YYB_CLICK_ID names that one.
 const DEVICE_ID_ENV = "MAGPIE_WORKBUDDY_DEVICE_ID"
 const DEVICE_CHANNEL_ID = "unknown"
 const QIMEI_APP_KEY = { darwin: "0MAC070JLSCWV1CM", win32: "0WIN070JLSH64IEE" }
@@ -227,12 +229,59 @@ function startQimei() {
   }
 }
 
-// deviceHeaders is the auth-state provider's two headers, the device list
-// present only once an id is known.
+// yybClickId is the app-store click id the desktop reads for attribution
+// (YybClickIdProviderImpl, 5.12.3): CODEBUDDY_YYB_CLICK_ID when set, else, on
+// Windows, the YybClickId value under HKCU then HKLM's Software\<name>, where
+// <name> is the product's win32RegValueName or applicationName ("WorkBuddy").
+// It is read once; a host without the value sends none, as the app does.
+const CLICK_ID_ENV = "CODEBUDDY_YYB_CLICK_ID"
+const click = { id: undefined, read: false }
+
+function yybClickId() {
+  if (click.read) return click.id
+  click.read = true
+  const given = String(process.env[CLICK_ID_ENV] ?? "").trim()
+  if (given) {
+    click.id = given
+    return click.id
+  }
+  if (process.platform !== "win32") return click.id
+  const name = "WorkBuddy"
+  for (const hive of ["HKCU", "HKLM"]) {
+    try {
+      const out = execFileSync("reg", ["query", `${hive}\\Software\\${name}`, "/v", "YybClickId"], {
+        encoding: "utf8",
+        timeout: 3000,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+      const said = /YybClickId\s+REG_SZ\s+(.+)/.exec(String(out))
+      if (said && said[1].trim()) {
+        click.id = said[1].trim()
+        return click.id
+      }
+    } catch {
+      // no such value here: try the next hive
+    }
+  }
+  return click.id
+}
+
+// deviceHeaders is the auth-state provider's two headers. Its list carries the
+// device id and, since 5.12.3, the app-store click id too: the provider builds
+// {qimei36} and {clickId, mediaCode: "yyb"} and sends the list when either is
+// there, leaving it out only when both are missing.
 function deviceHeaders() {
   startQimei()
   const out = { "X-Custom-Channel-Id": DEVICE_CHANNEL_ID }
-  if (device.id) out["X-Device-Id-List"] = JSON.stringify({ qimei36: device.id })
+  const qimei = device.id
+  const clicked = yybClickId()
+  if (qimei || clicked) {
+    out["X-Device-Id-List"] = JSON.stringify({
+      ...(qimei ? { qimei36: qimei } : {}),
+      ...(clicked ? { clickId: clicked, mediaCode: "yyb" } : {}),
+    })
+  }
   return out
 }
 
@@ -6734,4 +6783,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { settleMs: SETTLE_MS, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, seenIdentities, CN_WINDOWS, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, withVars, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS }
+export const _internal = { settleMs: SETTLE_MS, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, seenIdentities, CN_WINDOWS, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, withVars, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS, yybClickId, click, CLICK_ID_ENV }

@@ -11,7 +11,7 @@ import { afterEach, expect, test } from "bun:test"
 import { gunzipSync } from "node:zlib"
 import { WorkBuddyAuthPlugin, _internal } from "./index.mjs"
 
-const { SITES, DEVICE_CHANNEL_ID, cacheRetention } = _internal
+const { SITES, DEVICE_CHANNEL_ID, cacheRetention, click } = _internal
 const app = SITES.workbuddy.app
 const real = globalThis.fetch
 afterEach(() => (globalThis.fetch = real))
@@ -80,9 +80,30 @@ test("names the device as the app's auth-state provider does", async () => {
   const { headers } = await ask(chat())
   expect(headers.get("x-custom-channel-id")).toBe(DEVICE_CHANNEL_ID)
   const list = headers.get("x-device-id-list")
-  // the app omits the list when its SDK gave nothing; when it is there it is
-  // the provider's own JSON
-  if (list !== null) expect(JSON.parse(list)).toEqual({ qimei36: expect.any(String) })
+  // the app omits the list when neither id is there; when it is, it is the
+  // provider's own JSON: qimei36 and, since 5.12.3, the click id
+  if (list !== null) {
+    const got = JSON.parse(list)
+    for (const key of Object.keys(got)) expect(["qimei36", "clickId", "mediaCode"]).toContain(key)
+    if ("clickId" in got) expect(got.mediaCode).toBe("yyb")
+  }
+})
+
+test("the click id rides in the device list, as 5.12.3's provider builds it", async () => {
+  // the app reads CODEBUDDY_YYB_CLICK_ID first, so naming it is the shape the
+  // provider sends; a host without one sends the list without clickId. The id
+  // is read once and kept, so the read is reset for this case.
+  click.read = false
+  click.id = undefined
+  try {
+    const { headers } = await ask(chat(), { env: { CODEBUDDY_YYB_CLICK_ID: "clk-from-the-test" } })
+    const got = JSON.parse(headers.get("x-device-id-list"))
+    expect(got.clickId).toBe("clk-from-the-test")
+    expect(got.mediaCode).toBe("yyb")
+  } finally {
+    click.read = false
+    click.id = undefined
+  }
 })
 
 test("sends the TuringShield device token the app's check-in carries", async () => {

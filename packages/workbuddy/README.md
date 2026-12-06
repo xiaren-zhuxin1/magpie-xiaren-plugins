@@ -218,9 +218,9 @@ a restart forgets them and the next turn goes without, as before.
 Each chat carries WorkBuddy's headers:
 - `Authorization`, `X-User-Id`, `X-Domain`, `X-Product: SaaS`, `X-IDE-Type: WorkBuddy`;
 - the desktop CLI's `User-Agent`, `WorkBuddy/<app> <appName>/<app> CLI/<cli>`:
-  `WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0` on the China build and
-  `WorkBuddy/5.11.3 workbuddy-ai/5.11.3 CLI/2.176.0` on WorkBuddy AI (the
-  installed app, read 2026-11-18); `X-IDE-Version` is the app's version.
+  `WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0` on the China build and
+  `WorkBuddy/5.12.3 workbuddy-ai/5.12.3 CLI/2.181.0` on WorkBuddy AI (the
+  installed app, read 2026-12-06); `X-IDE-Version` is the app's version.
   A User-Agent not starting `WorkBuddy/<version>` is answered error 10085;
 - `X-Private-Data`: the CLI's model-optimization switch — `false` on a personal
   account, where optimization is on by default, and `true` for an enterprise
@@ -402,10 +402,33 @@ space around it no longer lets it through. It also puts `"tool_calls": []` on
 every delta; since 0.2.6 only a list with a call in it lets the reply
 through as it came.
 
+
+### What 5.12.3 changed (checked 2026-12-06)
+
+WorkBuddy 5.12.3 (CLI 2.181.0) keeps every contract this package sends:
+`/v2/chat/completions`, `/v3/config`, `/v2/report`, `/v1/messages`, the
+enterprise `member-custom-model-policy` check, the TuringShield channel
+`109144`, the QIMEI keys, `cache_retention` and `reasoning_summary`. Two
+things moved, and one of them is sent:
+
+- **`X-Device-Id-List` now carries the app-store click id**
+  (`{qimei36}`, plus `{clickId, mediaCode: "yyb"}` when there is one), and
+  the list goes out when **either** id is there, not only the QIMEI one.
+  The click id is `CODEBUDDY_YYB_CLICK_ID` when set, else Windows'
+  `HKCU`/`HKLM\Software\<win32RegValueName>` value `YybClickId` — read
+  here the same way (since 0.2.53).
+- **New headers that do not apply**: `x-source-*` goes only to Tencent MaaS
+  hosts (`tencentmaas.com` and its siblings), which neither build is;
+  `x-inference-caller*` comes from a user's own `CODEBUDDY_CUSTOM_HEADERS`
+  and is only sent to platform or internal proof hosts. Neither is sent here.
+
+A GPU device name (`WORKBUDDY_GPU_DEVICE_NAME`) is read by the desktop and
+passed to its daemon as an environment variable; the CLI never reads it, so
+it is not a request header and nothing is sent for it.
 ## The client's fingerprint (since 0.2.38)
 
 A request is only WorkBuddy's own client's if it says what that client says.
-Read off the installed app (WorkBuddy 5.11.3, 2026-12-01), these now go on
+Read off the installed app (WorkBuddy 5.11.3, re-read on 5.12.3 on 2026-12-06), these go on
 every request — a chat, `/v3/config`, the billing meter, the report:
 
 - **`X-Client-Product`, `X-Client-Platform`, `X-Client-Version`** — the app's
@@ -446,7 +469,7 @@ every request — a chat, `/v3/config`, the billing meter, the report:
   asks its own N-API bridge for before a prompt (`turing-sdk.js`:
   `configure(channelId, productName, productVersion)`, then
   `fetchDeviceToken`), and the one its check-in attaches by name
-  (`getCheckinRequestHeaders`). 5.11.3's `product.json` names channelId
+  (`getCheckinRequestHeaders`). 5.12.3's `product.json` still names channelId
   `109144`; the token lasts five minutes and is asked for again after that,
   as the app refreshes its own. It is asked for in a **child node** running
   the app's own bridge rather than loaded here — a native DLL has no business
