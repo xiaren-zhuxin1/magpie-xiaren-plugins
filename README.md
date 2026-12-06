@@ -563,3 +563,31 @@ shipped, the merge brings it to the line afterwards.
 
 A branch that has served its purpose stays: the branch records the work, the
 tag records the release.
+### After an upstream merge
+
+A merge that takes upstream's history but keeps this fork's files on
+conflicts can leave the tests upstream brought with no implementation: the
+`merge upstream/main (561 commits); keep this fork's workbuddy/codearts on
+conflicts` of 2026-12-05 dropped `workbuddy` 0.2.53's and 0.2.54's sign-in
+wait while their `signin-wait.test.mjs` came through, and nine tests were red
+on a clean `main` until `e34e1f7e` brought them back.
+
+So a merge like that is not done when it applies: run the suite it touched.
+`bun test` needs a temporary home, or `usage.test.mjs` refuses to read the
+real one:
+
+```sh
+tmp=$(mktemp -d); HOME=$tmp USERPROFILE=$tmp bun test packages/workbuddy
+```
+
+On Windows, in PowerShell:
+
+```powershell
+$tmp = Join-Path $env:TEMP ("wbhome-" + (New-Guid)); New-Item -ItemType Directory $tmp | Out-Null
+$env:USERPROFILE=$tmp; $env:HOME=$tmp
+& "$env:USERPROFILE\..\.bun\bin\bun.exe" test packages/workbuddy
+```
+
+A red test a clean checkout of the merge's parent shows too is the merge's,
+not the change's: check it there before calling it new.
+
