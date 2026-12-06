@@ -416,7 +416,7 @@ things moved, and one of them is sent:
   the list goes out when **either** id is there, not only the QIMEI one.
   The click id is `CODEBUDDY_YYB_CLICK_ID` when set, else Windows'
   `HKCU`/`HKLM\Software\<win32RegValueName>` value `YybClickId` — read
-  here the same way (since 0.2.53).
+  here the same way (since 0.2.54).
 - **New headers that do not apply**: `x-source-*` goes only to Tencent MaaS
   hosts (`tencentmaas.com` and its siblings), which neither build is;
   `x-inference-caller*` comes from a user's own `CODEBUDDY_CUSTOM_HEADERS`
