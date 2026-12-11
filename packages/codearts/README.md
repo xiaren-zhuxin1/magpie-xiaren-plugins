@@ -16,6 +16,9 @@ CodeArts（华为云码道）认证 provider 插件，用于 [magpie](https://us
 - **请求头对齐真实内核**：chat 请求删除 `lang` / `Chat-Id` / `Session-Id`，会话只认 `x-ot-session-id`。
 - **工程清理**：日志形状改为仓库惯例的 `{ body: { service, level, message } }` 并补 `.catch`；
   删除死字段 `chatId`；版本升至 0.3.24。
+- **User-Agent 兜底**：2026-12-05 起华为云边缘按 UA 拦截非客户端流量（`403 TM.00000001 网络繁忙`，
+  同一请求换 `opencode/<build>` 即 200）。本机读不到内核版本时不再省略 UA，而是声明
+  `DEFAULT_KERNEL_BUILD`（当前 26.11.302，本包验证过的最后一个构建）；版本头策略不变，仍不猜测。版本升至 0.3.32。
 - **适配 CodeArts Agent 26.11.302**：队列轮询在旧 `trace-queues` 路由返回 404 时
   回退到 `GET /api/v1/queue/status` 与 `GET /api/v1/queue/wait/query`（旧路由优先，
   26.11.200 行为不变）；实测 302 的 chat 不需要 `X-HW-ID`/`client_version` 指纹头

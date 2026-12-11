@@ -684,6 +684,14 @@ function modelDisplayName(modelId, state) {
  * when it cannot be read, and then no User-Agent is invented.
  */
 const KERNEL_VERSION_ENV = "MAGPIE_CODEARTS_KERNEL_VERSION"
+// The build the kernel's User-Agent names when nothing on the host says which
+// one it is (`opencode/<build>`). Since 2026-12-05 the vendor's edge refuses a
+// chat whose User-Agent is not the kernel's (`403 TM.00000001 网络繁忙`) while the
+// same request with it answers 200, so an unreadable kernel build no longer
+// means "leave the header off" — it means the request is turned away. The
+// version headers stay honest (see clientVersion: still no guess), and this
+// only names a build in the transport header.
+const DEFAULT_KERNEL_BUILD = "26.11.302"
 let _kernelVersion
 function kernelVersion(options = {}) {
   if (_kernelVersion !== undefined && !options.env && !options.root) return _kernelVersion
@@ -3177,8 +3185,12 @@ async function signedFetch(cred, input, init, context) {
     // Its own User-Agent: `opencode/<kernel build>`, not a browser's. This one is
     // the transport's default in the real client rather than a header it builds,
     // which is why it is the only one of the SDK's own left standing.
-    const kernel = kernelVersion()
-    if (kernel) headers.set("User-Agent", `opencode/${kernel}`)
+    // A host that cannot say which kernel it runs still sends the kernel's own
+    // User-Agent: the fallback build is the last one this package was verified
+    // against, and an absent header is refused by the edge (see
+    // DEFAULT_KERNEL_BUILD). MAGPIE_CODEARTS_KERNEL_VERSION still wins when set.
+    const kernel = kernelVersion() || version || DEFAULT_KERNEL_BUILD
+    headers.set("User-Agent", `opencode/${kernel}`)
     // And nothing else of the `x-…` family. The kernel's provider rebuilds its
     // request from a whitelist, so a header it does not list is never sent — not
     // the SDK's `x-session-affinity`/`x-message-id`, and not one a host or an

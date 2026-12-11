@@ -5388,10 +5388,11 @@ test("a chat sends only the `x-…` headers the kernel sends, whatever the host 
   ]) {
     assert.equal(h.has(there), true, `${there} is part of the kernel's chat identity`)
   }
-  // Its own User-Agent names the kernel build, never a browser's — and is left off
-  // entirely when no build can be read.
-  const kernel = x.kernelVersion()
-  assert.equal(h.get("User-Agent"), kernel ? `opencode/${kernel}` : null)
+  // Its own User-Agent names the kernel build, never a browser's. With no build
+  // readable it names the package's verified fallback instead of nothing: the
+  // edge turns away a chat whose User-Agent is not the kernel's.
+  const kernel = x.kernelVersion() || "26.11.302"
+  assert.equal(h.get("User-Agent"), `opencode/${kernel}`)
   // The `x-` prune leaves the transport's own headers alone.
   assert.equal(h.get("content-type") !== null, true, "the body's content-type survives")
 })
