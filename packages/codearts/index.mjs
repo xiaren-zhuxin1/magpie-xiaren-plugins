@@ -281,6 +281,24 @@ const CHAT_OT_FUNCTION = "agent-claw"
 // address this host sees and the one the request leaves from differ, and a
 // header naming one while the other is used contradicts what the kernel sends.
 const CLIENT_IP_ENV = "MAGPIE_CODEARTS_CLIENT_IP"
+
+// The agent scenario the IDE stamps on a chat (`x-codearts-doer-scenario-type`).
+// The kernel only sends it when its own store carries one; a build that cannot
+// know the value leaves the header off rather than inventing one, so this stays
+// opt-in through the environment.
+const SCENARIO_TYPE_ENV = "MAGPIE_CODEARTS_SCENARIO_TYPE"
+
+/**
+ * The scenario token to send, or "" to leave the header off.
+ *
+ * Only a plain token is accepted: a value with whitespace or a newline is a
+ * configuration mistake, and sending it verbatim would put something on the
+ * wire the kernel never sends.
+ */
+function scenarioType(env = process.env) {
+  const asked = firstOf(env?.[SCENARIO_TYPE_ENV])
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(asked) ? asked : ""
+}
 const SESSION_RETRY_DELAYS_MS = [2_000, 4_000, 6_000, 8_000, 10_000] // the last repeats
 // How long a conversation keeps its upstream session while idle. The gateway
 // holds a finished session for about a minute, so a slot is only handed over
@@ -2815,6 +2833,7 @@ const CHAT_X_HEADERS = new Set([
   "x-ot-session-id", "user-session-id", "x-ot-parent-session-id",
   "x-ot-trace-id", "x-ot-span-id", "x-snap-traceid", "x-ot-function",
   "x-ot-client-type", "x-ot-client-version", "user-msg-id",
+  "x-codearts-doer-scenario-type",
   "x-security-token", "x-sdk-date", "x-sdk-content-sha256",
   "x-language", "x-encrypt-algo", "x-encrypt-key-id",
   "x-encrypt-iv", "x-encrypt-tag", "x-encrypt-ts",
@@ -3147,6 +3166,12 @@ async function signedFetch(cred, input, init, context) {
     // sends.
     headers.set("user-msg-id", turn.messageId)
     headers.set("created-time", new Date().toISOString().replace(/\.\d{3}Z$/, "Z"))
+    // The IDE's own chat carries the scenario it launched for. It is not known
+    // here, so it goes only when configured — an invented token would be a
+    // worse fingerprint than an absent header, which the kernel also produces
+    // when its store carries none.
+    const scenario = scenarioType()
+    if (scenario) headers.set("x-codearts-doer-scenario-type", scenario)
     const ip = clientIp()
     if (ip) headers.set("client-ip", ip)
     // Its own User-Agent: `opencode/<kernel build>`, not a browser's. This one is
@@ -5170,7 +5195,7 @@ export const _internal = {
   firstOf, asRecord, safeJson, num, clamp, prettify, normalizeModelId, upstreamModelId, formatCredit,
   DEFAULT_LOCALE, LOCALE_ENV, codeartsLocale,
   CLIENT_TYPE, CLIENT_PLUGIN_NAME, CLIENT_IDE_NAME, CLIENT_VERSION_ENV, IDE_DIR_ENV, ideInstallDir, ideVersionFromKernel,
-  CLIENT_IP_ENV, clientVersion, clientIp, PRIVATE_IPV4, kernelVersion, KERNEL_VERSION_ENV, CHAT_OT_FUNCTION, modelDisplayName, CONVERSATION_HEADER, derivedSessionId, createSessionPool,
+  CLIENT_IP_ENV, clientVersion, clientIp, PRIVATE_IPV4, SCENARIO_TYPE_ENV, scenarioType, kernelVersion, KERNEL_VERSION_ENV, CHAT_OT_FUNCTION, modelDisplayName, CONVERSATION_HEADER, derivedSessionId, createSessionPool,
   b64url, utf8, sha256Hex, hmacSha256Hex,
   generatePkcePair, generateDpopKeyPair, keyPairFromStoredJwk, signDpopJws,
   // 26.11.200 sm4-gcm transport encryption

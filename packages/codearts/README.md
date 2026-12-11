@@ -22,11 +22,11 @@ CodeArts（华为云码道）认证 provider 插件，用于 [magpie](https://us
   （真实请求 200），故不新增；`MAGPIE_CODEARTS_OPENGW_HOST` 可指向 gamma 网关
   (`snapengine-apig.cn-north-7`)，`MAGPIE_CODEARTS_CHAT_API_BASE` 可覆盖 chat 基址
   （覆盖的主机同时纳入签名允许集；队列新路由 400 继续回退；退役记忆按主机）。
-  版本升至 0.3.30；端点矩阵见 `docs/26.11.302-drift.md`。
+  版本升至 0.3.31；端点矩阵见 `docs/26.11.302-drift.md`。
 
 ## 验证状态
 
-- 249 个单元测试全通过（`bun test`）。临时目录清理在 Windows 上会重试，不再把已通过的测试判失败；`sm4-ctr` 交叉校验在该运行时没有这个 cipher 时跳过并打印一行说明。
+- 255 个单元测试全通过（`node --test` / `bun test`）。临时目录清理在 Windows 上会重试，不再把已通过的测试判失败；`sm4-ctr` 交叉校验在该运行时没有这个 cipher 时跳过并打印一行说明。
 - 运行时实测：内核端口发现、`/v1/init` 配置、真实 OAuth authorize URL、真实 chat 请求头均已抓包确认。
 - 详见同目录或上游归档的 `CodeArts_运行时验证报告_2026-11-17.md`。
 
@@ -221,6 +221,11 @@ rate), shown as `DeepSeek-V4.1-Flash-1017`, not folded into `DeepSeek-V4.1-Flash
   the address this host sees is not the one the request leaves from), and an IPv4 written there
   is sent as it is — the way a machine with several private addresses (a Hyper-V or Docker
   adapter beside the cable) says which one it would really name.
+  `MAGPIE_CODEARTS_SCENARIO_TYPE` decides whether `x-codearts-doer-scenario-type` goes out: the
+  real IDE stamps the agent scenario it launched for, and the kernel omits the header entirely
+  when its store carries none. The value is not knowable here, so an invented one would be a
+  worse fingerprint than an absent header — the header is sent only when a plain token is
+  configured, and a value that is not one is dropped rather than written verbatim.
 - **One conversation is one upstream session** (since 0.3.25). The real kernel sends its
   conversation id as `x-ot-session-id`, so each conversation uses one of the account's three
   sessions instead of the whole account sharing one id. An account keeps a pool of at most

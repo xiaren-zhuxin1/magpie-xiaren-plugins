@@ -5759,6 +5759,24 @@ test("client-ip is the host's own address, or the one written by hand, or nothin
   }
 })
 
+test("x-codearts-doer-scenario-type goes out only when the scenario is configured", () => {
+  // The kernel sends this header only when its own store carries a scenario; a
+  // build that cannot know the value must leave it off rather than invent one.
+  assert.equal(x.scenarioType({}), "")
+  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "" }), "")
+  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "   " }), "")
+  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "codeagent" }), "codeagent")
+  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "  codeagent  " }), "codeagent")
+  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "code_arts-1.2" }), "code_arts-1.2")
+  // A trailing newline is trimmed away, the way every other env value here is.
+  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "codeagent\n" }), "codeagent")
+  // Anything that is not a plain token is a configuration mistake, not a value
+  // to put on the wire.
+  for (const bad of ["a b", "code\nagent", "code agent", "-leading", "中文"]) {
+    assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: bad }), "", bad)
+  }
+})
+
 test("user_prompt is the last user turn as the kernel sends it", () => {
   const f = x.lastUserPrompt
   // the last user turn wins, trimmed
