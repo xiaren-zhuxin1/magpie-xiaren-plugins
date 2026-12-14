@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DevEcoCodePlugin, _internal } from "./index.mjs"
 
-const { createPlugin, modelsOf, agreementsAccepted, europeanTimezone, decodeJwt, listenLoopback, ENDPOINTS, CLIENT_VERSION } = _internal
+const { createPlugin, idFrom, freshId, sessionOf, taskOf, modelsOf, agreementsAccepted, europeanTimezone, decodeJwt, listenLoopback, ENDPOINTS, CLIENT_VERSION } = _internal
 const STUDIO = ENDPOINTS.studio
 const MAAS = `${STUDIO}/sse/codeGenie/maas/v2`
 
@@ -158,6 +158,18 @@ describe("sign-in", () => {
     expect((await fails(abroad, "tempToken=t&siteId=1")).result.error).toContain("mainland China")
   })
 
+  test("a real-name check that says no is asked again with refresh, as DevEco Code asks", async () => {
+    const studio = fakeStudio({
+      "GET /authrouter/auth/api/jwToken/check": ({ headers }) =>
+        headers.get("refresh") === "true"
+          ? json(200, { status: true, userInfo: { accessToken: "fresh", nationalCode: "CN", realName: "true" } })
+          : json(200, { status: true, userInfo: { accessToken: "stale", nationalCode: "CN", realName: "false" } }),
+    })
+    const { result } = await fails(studio, "tempToken=t&siteId=1")
+    expect(result.type).toBe("success")
+    expect(result.access).toBe("fresh")
+  })
+
   test("a token exchange without a JWT fails", async () => {
     const studio = fakeStudio({ "GET /authrouter/auth/api/temptoken/check": () => new Response("<html>", { status: 200 }) })
     expect((await fails(studio, "tempToken=t&siteId=1")).result.error).toContain("no JWT")
@@ -180,6 +192,37 @@ describe("sign-in", () => {
       await mkdir(join(dir, "h", ".local", "state", "deveco"), { recursive: true })
       await writeFile(join(dir, "h", ".local", "state", "deveco", "product-agreement.json"), JSON.stringify({ version: "1" }))
       expect(await agreementsAccepted({ env: {}, home: join(dir, "h") })).toBe(true)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  // 煮酒: the sign-in never opened. DevEco Studio signs the agreements
+  // itself and writes no product-agreement.json; its DevEco Code keeps its
+  // files in <Studio's system path>/deveco-code/v1.
+  test("DevEco Code used inside DevEco Studio counts as agreed, on every system", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "deveco-"))
+    try {
+      const cases = [
+        ["darwin", {}, join(dir, "Library", "Caches", "Huawei")],
+        ["win32", { LOCALAPPDATA: join(dir, "Local") }, join(dir, "Local", "Huawei")],
+        ["linux", {}, join(dir, ".cache", "Huawei")],
+        ["linux", { XDG_CACHE_HOME: join(dir, "xc") }, join(dir, "xc", "Huawei")],
+      ]
+      for (const [platform, env, caches] of cases) {
+        const ask = () => agreementsAccepted({ env: { XDG_STATE_HOME: join(dir, "none"), ...env }, home: dir, platform })
+        expect(await ask()).toBe(false)
+        // Studio installed, DevEco Code never opened in it
+        await mkdir(join(caches, "DevEcoStudio6.0", "deveco-code", "v1"), { recursive: true })
+        expect(await ask()).toBe(false)
+        await writeFile(join(caches, "DevEcoStudio6.0", "deveco-code", "v1", "x"), "")
+        expect(await ask()).toBe(true)
+        await rm(caches, { recursive: true, force: true })
+        // another product's folder under Huawei's isn't Studio
+        await mkdir(join(caches, "Other", "deveco-code", "v1", "state"), { recursive: true })
+        expect(await ask()).toBe(false)
+        await rm(caches, { recursive: true, force: true })
+      }
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -254,15 +297,18 @@ describe("chat", () => {
     expect(loaded.baseURL).toBe(MAAS)
     const res = await loaded.fetch(`${MAAS}/chat/completions`, {
       method: "POST",
-      headers: { authorization: "Bearer deveco-oauth", "x-session-affinity": "ses_1", "content-type": "application/json" },
+      headers: { authorization: "Bearer deveco-oauth", "x-session-affinity": "ses_1", "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify({ model: "deepseek-v4", stream: true, messages: [] }),
     })
     const sent = studio.calls.find((c) => c.url.pathname.endsWith("/chat/completions"))
     expect(sent.headers.get("authorization")).toBe("Bearer at-1")
-    expect(sent.headers.get("Session-Id")).toBe("ses_1")
-    expect(sent.headers.get("x-deveco-session")).toBe("ses_1")
+    expect(sent.headers.get("Session-Id")).toBe(idFrom("ses", "ses_1"))
+    expect(sent.headers.get("x-deveco-session")).toBe(idFrom("ses", "ses_1"))
+    expect(sent.headers.get("x-session-affinity")).toBeNull()
+    expect(sent.headers.get("x-deveco-agent")).toBeNull()
+    expect(sent.headers.get("accept")).toBe("text/event-stream")
     expect(sent.headers.get("Chat-Id")).toMatch(/^[0-9a-f]{32}$/)
-    expect(sent.headers.get("lang")).toBe("cn")
+    expect(sent.headers.get("lang")).toBe("en")
     expect(sent.headers.get("User-Agent")).toBe(`deveco/${CLIENT_VERSION}`)
     expect(sent.headers.get("x-deveco-client")).toBe(`deveco-code@${CLIENT_VERSION}`)
     expect(sent.headers.get("X-DevEco-Improvement-Enabled")).toBe("false")
@@ -275,6 +321,7 @@ describe("chat", () => {
     expect(exit.url.searchParams.get("modelId")).toBe("deepseek-v4")
     expect(exit.headers.get("Chat-Id")).toBe(sent.headers.get("Chat-Id"))
     expect(exit.headers.get("x-deveco-task")).toBe(sent.headers.get("x-deveco-task"))
+    expect(exit.headers.get("Session-Id")).toBe(sent.headers.get("Session-Id"))
     expect(exit.headers.get("authorization")).toBe("Bearer at-1")
 
     // the same session keeps its Chat-Id; a non-streamed call goes to no-stream
@@ -285,8 +332,77 @@ describe("chat", () => {
     })
     const second = studio.calls.filter((c) => c.url.pathname.includes("chat/completions")).at(-1)
     expect(second.url.pathname).toBe("/sse/codeGenie/maas/v2/no-stream/chat/completions")
+    expect(second.headers.get("accept")).toBe("application/json")
     expect(second.headers.get("Chat-Id")).toBe(sent.headers.get("Chat-Id"))
     expect(JSON.parse(second.init.body).thinking).toBeUndefined()
+  })
+
+  // plugins#2425, #2441, #2448: Huawei answers 400 "SSE request header
+  // X-DevEco-Task is too long", then "Session-Id is too long", to anything
+  // over 32 characters. DevEco Code 0.3.1 sends 30-character ids there.
+  const SHAPE = (p) => new RegExp(`^${p}_[0-9a-f]{12}[0-9A-Za-z]{14}$`)
+  const chatOnce = async (headers, messages = [{ role: "user", content: "hi" }], extra = {}) => {
+    const studio = fakeStudio()
+    const p = plugin(studio)
+    const loaded = await p.auth.loader(async () => auth)
+    await loaded.fetch(`${MAAS}/chat/completions`, { method: "POST", headers, body: JSON.stringify({ model: "m", stream: true, messages, ...extra }) })
+    return studio.calls.find((c) => c.url.pathname.endsWith("/chat/completions")).headers
+  }
+
+  test("every id goes to Huawei in DevEco Code's 30-character shape, whatever the caller's session", async () => {
+    const dsh = "session-0f7d9c2e-4b1a-4c3e-9d2f-8a6b5c4d3e2f"
+    expect(dsh.length).toBe(44)
+    for (const headers of [{}, { "x-session-affinity": dsh }, { "x-magpie-session": dsh }, { "x-deveco-session": "x".repeat(200) }, { "x-session-affinity": "ses_1" }]) {
+      const sent = await chatOnce(headers)
+      for (const k of ["Session-Id", "x-deveco-session", "x-deveco-task", "Chat-Id"]) expect(sent.get(k).length).toBeLessThanOrEqual(32)
+      expect(sent.get("Session-Id")).toMatch(SHAPE("ses"))
+      expect(sent.get("x-deveco-session")).toBe(sent.get("Session-Id"))
+      expect(sent.get("x-deveco-task")).toMatch(SHAPE("msg"))
+      expect(sent.get("x-session-affinity")).toBeNull()
+    }
+    // DevEco Code's own session is sent as it came
+    const own = freshId("ses")
+    expect((await chatOnce({ "x-deveco-session": own })).get("Session-Id")).toBe(own)
+  })
+
+  // #2467 (YOLOvsoar): the ids DevEco Code 0.3.1-stable really sent.
+  test("DevEco Code 0.3.1-stable's real ids fit, and its session goes as it came", async () => {
+    const session = "ses_d903c5b5effey0JRVEysH60QDT"
+    const task = "msg_26fc2b2d3001tsvA8b9HM1tahK"
+    expect([session.length, task.length]).toEqual([30, 30])
+    const sent = await chatOnce({ "x-deveco-session": session, "x-deveco-task": task })
+    expect(sent.get("Session-Id")).toBe(session)
+    expect(sent.get("x-deveco-session")).toBe(session)
+    expect(sent.get("x-deveco-task")).toMatch(SHAPE("msg"))
+    for (const k of ["Session-Id", "x-deveco-session", "x-deveco-task"]) expect(sent.get(k).length).toBeLessThanOrEqual(32)
+  })
+
+  test("one conversation keeps one session; long ids are hashed, not cut into the same one", async () => {
+    const a = "session-0f7d9c2e-4b1a-4c3e-9d2f-8a6b5c4d3e2f"
+    const b = "session-0f7d9c2e-4b1a-4c3e-9d2f-8a6b5c4d3e30"
+    expect(a.slice(0, 32)).toBe(b.slice(0, 32))
+    const first = (await chatOnce({ "x-magpie-session": a })).get("Session-Id")
+    expect((await chatOnce({ "x-magpie-session": a })).get("Session-Id")).toBe(first)
+    expect((await chatOnce({ "x-magpie-session": b })).get("Session-Id")).not.toBe(first)
+    expect(sessionOf(a)).toBe(first)
+    // no session from the caller: a new one each call, as no conversation is named
+    expect(sessionOf("")).not.toBe(sessionOf(""))
+  })
+
+  test("x-deveco-task is one per user message, kept across that turn's tool steps", async () => {
+    const turn = [{ role: "user", content: "fix it" }]
+    const step1 = (await chatOnce({ "x-magpie-session": "s" }, turn)).get("x-deveco-task")
+    const step2 = (await chatOnce({ "x-magpie-session": "s" }, [...turn, { role: "assistant", tool_calls: [] }, { role: "tool", content: "ok" }])).get("x-deveco-task")
+    expect(step2).toBe(step1)
+    const next = (await chatOnce({ "x-magpie-session": "s" }, [...turn, { role: "assistant", content: "done" }, { role: "user", content: "thanks" }])).get("x-deveco-task")
+    expect(next).not.toBe(step1)
+    expect((await chatOnce({ "x-magpie-session": "other" }, turn)).get("x-deveco-task")).not.toBe(step1)
+    expect(taskOf("s", undefined)).toMatch(SHAPE("msg"))
+  })
+
+  test("a non-streamed call asks for JSON, a streamed one for the event stream, whatever the caller asked", async () => {
+    expect((await chatOnce({ accept: "text/event-stream" }, undefined, { stream: false })).get("accept")).toBe("application/json")
+    expect((await chatOnce({ accept: "application/json" })).get("accept")).toBe("text/event-stream")
   })
 
   test("renews a due token before the call", async () => {

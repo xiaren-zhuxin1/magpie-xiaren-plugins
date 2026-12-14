@@ -1,51 +1,3 @@
-# magpie-codearts-plugins
-
-CodeArts（华为云码道）认证 provider 插件，用于 [magpie](https://usemagpie.ai) / OpenCode。
-
-## 来源
-
-本项目从 `magpie-community/plugins` 的 `packages/codearts`（提交 `8c7e8f66`）提取，
-并包含以下经本机实践验证的改动：
-
-- **登录指纹可配置**：OAuth 授权 URL 的 `plugin-name` / `plugin-version` / `theme`
-  由写死常量改为「环境变量 → 本机 IDE 认证扩展 manifest → 兜底」三级解析，全部 URL 编码。
-  运行时抓包确认真实 IDE 发送 `plugin-name=snap_AIIDE`、`plugin-version=5.4.2`。
-- **X-Language 全局收敛**：所有 CodeArts snap-access 签名请求统一在 `signFor()` 签名后注入
-  一个 `X-Language`（默认 `zh-cn`，环境变量 `MAGPIE_CODEARTS_LOCALE` 覆盖），跟随 IDE 语言
-  而非站点。真实内核 chat 的 `[header-debug] full headers` 证实：国内/国际站中文 IDE 均为 `zh-cn`。
-- **请求头对齐真实内核**：chat 请求删除 `lang` / `Chat-Id` / `Session-Id`，会话只认 `x-ot-session-id`。
-- **工程清理**：日志形状改为仓库惯例的 `{ body: { service, level, message } }` 并补 `.catch`；
-  删除死字段 `chatId`；版本升至 0.3.24。
-- **User-Agent 兜底**：2026-12-05 起华为云边缘按 UA 拦截非客户端流量（`403 TM.00000001 网络繁忙`，
-  同一请求换 `opencode/<build>` 即 200）。本机读不到内核版本时不再省略 UA，而是声明
-  `DEFAULT_KERNEL_BUILD`（当前 26.11.302，本包验证过的最后一个构建）；版本头策略不变，仍不猜测。版本升至 0.3.32。
-- **适配 CodeArts Agent 26.11.302**：队列轮询在旧 `trace-queues` 路由返回 404 时
-  回退到 `GET /api/v1/queue/status` 与 `GET /api/v1/queue/wait/query`（旧路由优先，
-  26.11.200 行为不变）；实测 302 的 chat 不需要 `X-HW-ID`/`client_version` 指纹头
-  （真实请求 200），故不新增；`MAGPIE_CODEARTS_OPENGW_HOST` 可指向 gamma 网关
-  (`snapengine-apig.cn-north-7`)，`MAGPIE_CODEARTS_CHAT_API_BASE` 可覆盖 chat 基址
-  （覆盖的主机同时纳入签名允许集；队列新路由 400 继续回退；退役记忆按主机）。
-  版本升至 0.3.31；端点矩阵见 `docs/26.11.302-drift.md`。
-
-## 验证状态
-
-- 255 个单元测试全通过（`node --test` / `bun test`）。临时目录清理在 Windows 上会重试，不再把已通过的测试判失败；`sm4-ctr` 交叉校验在该运行时没有这个 cipher 时跳过并打印一行说明。
-- 运行时实测：内核端口发现、`/v1/init` 配置、真实 OAuth authorize URL、真实 chat 请求头均已抓包确认。
-- 详见同目录或上游归档的 `CodeArts_运行时验证报告_2026-11-17.md`。
-
-## 安装（从本仓库）
-
-```sh
-magpie plugin add <本仓库路径或 clone URL>
-magpie plugin login codearts
-```
-
-## License
-
-MIT — 见 [LICENSE](LICENSE)。原作者与贡献者见 [README.md](README.md) 的 Credits 一节。
-
----
-
 # @magpie-community/opencode-codearts-auth
 
 Signs in to **Huawei Cloud** and serves two providers in OpenCode and magpie:
@@ -134,6 +86,24 @@ once the IDE has renewed it, never through STS. Until then a renewal only fails 
 (`503`, the sign-in kept); signing in to another account in the IDE doesn't change this one.
 The account is the IDE's `domainId`.
 
+**Sign in from the CodeArts Desktop on this machine** (since 0.3.31): the CodeArts Desktop app
+(the Electron one, not the Agent IDE above) keeps its sign-in in Electron's safeStorage, so
+when the Desktop is installed and signed in here, another method takes its sign-in instead of a
+browser. Its store is `%APPDATA%\codearts`: `Local State` holds `os_crypt.encrypted_key`, the
+32-byte AES key sealed with DPAPI for the current Windows user, and each
+`secretStorage\*.enc` is base64 of `v10` + a 12-byte nonce + AES-256-GCM ciphertext and tag.
+Decrypted, it holds `session.accessKey` / `secretKey` / `securityToken`, `domainId`,
+`expiresAt` and `stationType` (`HC` is the mainland station).
+
+Windows only: the key is DPAPI's there, so the macOS (Keychain) and Linux (libsecret) stores
+are not read. The files are the Desktop's: they are only ever read, never written, and the
+session's refresh token is deliberately never spent — an STS refresh token is spent once, so
+spending the Desktop's here would sign the Desktop itself out. A sign-in from it is renewed by
+reading the files again once the Desktop has renewed them (it renews its own, about every two
+hours, while it runs), never through STS. A missing store, an unreadable one, or one without
+a whole credential is "unknown": the method isn't offered, or the sign-in fails saying why
+(never with a secret). The account is the Desktop's `domainId`.
+
 **The international station** (since 0.3.10, #998): a credential from the international
 CodeArts (`stationType: "international"`) is sent only to
 `snap-access.ap-southeast-1.myhuaweicloud.com`, and a mainland one only to the mainland hosts.
@@ -199,57 +169,53 @@ rate), shown as `DeepSeek-V4.1-Flash-1017`, not folded into `DeepSeek-V4.1-Flash
   `mcp__plugin_android-emulator_android-emulator__android_discover_project`) goes as its first
   55 characters, `_` and 8 hex of its SHA-256, and the tool calls in the answer, streamed or
   not, carry the agent's own name again.
-- Every model is listed as text only (`modalities.input: ["text"]`, `image: false`): CodeArts
-  answers an image with `InferHub.001001020.406` "The request model is not multimodal". Since
-  0.2.4 magpie is told so, and describes an image for the model or leaves it out. That refusal,
-  inside a `200` or with any status, comes back as a `400`, not a `502` an agent would ask again.
-- Every CodeArts snap-access signed request carries one `X-Language`, set **after** signing so it never enters
-  `SignedHeaders`. Since 0.3.24 it follows the IDE's language (default `zh-cn`), not the
-  station: the real kernel sends `zh-cn` on the international station too when the IDE is in
-  Chinese. Override with `MAGPIE_CODEARTS_LOCALE` (e.g. `en-us`) for an English IDE. Chat sends
-  no `lang`, `Chat-Id` or `Session-Id`; sessions key on `x-ot-session-id` alone.
-- **The client identity** (since 0.3.25). Every chat request also carries what the real kernel
-  sends about itself, measured from its own `[header-debug] full headers` on 2026-11-17:
-  `x-ot-client-type: IDE`, `x-ot-client-version`, `plugin-name: codemate_vscode`,
-  `plugin-version`, `ide-name: VSCode`, `ide-version`, an empty `x-ot-function`, `model-id` /
-  `model-name`, a fresh `user-msg-id` and `created-time`, and the host's private IPv4 as
-  `client-ip`. All are unsigned (set after signing, like the headers above), so a signature
-  never covers them. The version is the IDE's own build: read from the installed IDE's
-  `resources/app/product.json` of an install found on its own (env var, the
-  Windows uninstall entry, the usual places), else `MAGPIE_CODEARTS_CLIENT_VERSION`,
-  else the IDE version in the kernel file name — and with none of them, those
-  rather than guessed: a claimed 26.11.100 beside a sealed body (a 26.11.200 behaviour)
-  would be a contradiction, where a missing header only reads as a version difference.
-  `MAGPIE_CODEARTS_CLIENT_IP` decides the `client-ip` outright: `off` sends none (behind a proxy
-  the address this host sees is not the one the request leaves from), and an IPv4 written there
-  is sent as it is — the way a machine with several private addresses (a Hyper-V or Docker
-  adapter beside the cable) says which one it would really name.
-  `MAGPIE_CODEARTS_SCENARIO_TYPE` decides whether `x-codearts-doer-scenario-type` goes out: the
-  real IDE stamps the agent scenario it launched for, and the kernel omits the header entirely
-  when its store carries none. The value is not knowable here, so an invented one would be a
-  worse fingerprint than an absent header — the header is sent only when a plain token is
-  configured, and a value that is not one is dropped rather than written verbatim.
-- **One conversation is one upstream session** (since 0.3.25). The real kernel sends its
-  conversation id as `x-ot-session-id`, so each conversation uses one of the account's three
-  sessions instead of the whole account sharing one id. An account keeps a pool of at most
-  three ids: a conversation keeps its own while active and for `90s` after going quiet (the
-  gateway holds a finished session for about a minute), and only then may its slot be handed
-  to another conversation — so a fourth conversation never opens a session the gateway would
-  refuse (`TM.00001041`).
+- The five models CodeArts' agent kernel declares in `multimodalModels` (`deepseek-v4.1-flash-1017`,
+  `glm-5.3-flash`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `kimi-k3`; measured on CodeArts 0.2.9,
+  2026-11-23) are listed as taking images (`modalities.input: ["text", "image"]`); the kernel sends
+  the image to the same `/api/v2/chat/completions` endpoint as a data URL, and all five answered one
+  on a real account. Every other model is listed as text only (`modalities.input: ["text"]`,
+  `image: false`): CodeArts answers an image with `InferHub.001001020.406` "The request model is not
+  multimodal". Since 0.2.4 magpie is told so, and describes an image for a text-only model or leaves
+  it out. That refusal, inside a `200` or with any status, comes back as a `400`, not a `502` an agent
+  would ask again.
+- CodeArts' content check (`InferHub.ModelArts.81011.403`, "抱歉，我无法提供关于您提问内容的建议。作为 AI
+  编程助手…") turns a request away for what it asks, not for the account: the same account answers
+  the next request. Since 0.3.30 it comes back, inside a `200` or with any status, as a `400` whose
+  error is `content_filter`, with CodeArts' words and code, so magpie asks the routing group's next
+  member and rests nothing. Its `.403` never renews or marks the sign-in.
+- Every request goes out with the user-agent CodeArts Agent's own chats carry,
+  `ai-sdk/provider-utils/4.0.21 runtime/bun/1.4.4` (its agent kernel, CodeArts Agent 26.11.200),
+  never the caller's. Since 0.3.32 (#1900): Huawei's WAF answers `magpie/<version>` with `403`
+  `TM.00000001` ("网络繁忙，请稍后重试"), so from 2026-12-03 every chat through magpie failed. That `403`
+  turns the request away, not the account: it comes back as a `503` that keeps the sign-in, and
+  magpie asks the next account or member.
+- **A 403 is not necessarily a signed-out account.** Only the codes CodeArts
+  Agent itself treats as a missing or expired token mark the sign-in as expired:
+  `APIG.0613` and `DEV.00000001` through `DEV.00000003`. Every other ordinary 403 keeps
+  the sign-in (`NOT_IN_WHITELIST`), including the authorisation, free-time and
+  no-project codes `TM.00001005`, `TM.00001021`, `TM.00020025` and
+  `TM.00020007`. The WAF's `TM.00000001` (or any response whose text contains
+  `网络繁忙`) becomes a 503 and keeps the sign-in. On the chat path a
+  stale-token 403 (`APIG.0301`, `APIG.0307`, `APIG.0602`, "security token has
+  expired" or "verify ak sk signature fail") is renewed through STS first: a
+  successful renewal sends the request again once; an STS-confirmed dead sign-in
+  marks it expired, and a temporary renewal failure is a 503 that keeps it.
+  Ordinary 403s (authorisation, free-time, no-project codes) still never renew.
+  The content-safety refusal
+  (`InferHub.ModelArts.81011.403`) is handled separately, as a
+  `400 content_filter` (above).
 
 ## Usage and check-in
 
 - Usage: the credit buckets of `snap-manager/v1/statistics/plugin` (only the package total
   pauses the account; the basic / on-demand / bonus buckets are shown aside) and the free daily
   token pool.
-- When each credit batch expires is read from the credit-batch calls the CodeArts console used to
-  make (`snap-manager/v1/package/credit/page`, `v1/ops/credit/*`). Since 2026-11-21 the gateway
-  publishes neither ("APIG.0101: The API does not exist or has not been published"), so one
-  answer of that kind settles it for the account and the plugin stops asking; the card then goes
-  on from a small ledger of the check-ins it claimed,
+- When each credit batch expires is read from the CodeArts console's own calls
+  (`snap-manager/v1/package/credit/page`, `v1/ops/credit/*`); when those can't be read, the
+  plugin falls back to a small ledger of the check-ins it claimed,
   `~/.config/magpie/codearts-checkins.json` (or `MAGPIE_CODEARTS_LEDGER`), each check-in until
-  the date its claim named, and from the plan's `end_date`. This part is still being checked
-  against more accounts — trust the CodeArts console where they differ.
+  the date its claim named. This part is still being checked against more accounts — trust the
+  CodeArts console where they differ.
 - A window's `runsOutAt` / `runsOut` is only credit its own remainder holds: none when the bucket
   is empty, never more than it has left, and the total's is the buckets' own. The ledger can't
   tell what was spent of a check-in, so from it the amount is the vendor's own
@@ -264,7 +230,9 @@ rate), shown as `DeepSeek-V4.1-Flash-1017`, not folded into `DeepSeek-V4.1-Flash
   same list; a contest's one-time sign-up gift is left to the user. A contest check-in the
   account has not signed up for is not claimable, so it is skipped and the ordinary one is still
   claimed. The dates are the vendor list's own (`extra.endTime`), not hardcoded here, so the
-  campaign stops being claimed when it ends. Turn on
+  campaign stops being claimed when it ends. An account already checked in today (in the IDE,
+  say) is answered `done` with the day's campaigns' listed amounts (`benefitAmount`) as its
+  `credit`, so the card still says what the day gave. Turn on
   *Auto check-in* for CodeArts under **Settings → Usage → Plugins**.
 
 ## OfficeAce (the second provider)
@@ -328,8 +296,13 @@ invented; an expired bucket is folded away and takes no part in the active total
 that expires on that Beijing day. When every bucket has expired, a used-up total remains so the
 account is paused instead of being routed without a limit. The check-in is
 `POST {subscription}/v1/subscription/bonus/claim` once a Beijing day: a 2xx with no
-`bonus_skus` is 「今日已无新增可领」 (`done`), not a failure. Turn on *Auto check-in* for OfficeAce
-under **Settings → Usage → Plugins**.
+`bonus_skus` is 「今日已无新增可领」 (`done`), not a failure. An account with no package (`403
+OfficeAce.11020604` 未订购套餐, a new account that never opened the free 「个人体验版」) is
+`ineligible`, and the message says to open 个人体验版 (¥0) on the plan page of the OfficeAce (果办)
+app, then press *Check in now*. The plugin never opens it itself: OfficeAce's own app opens it only
+when the user presses its free-plan button, and an order, even a ¥0 one, is the user's to place
+(#1682; how the trial is ordered was read in MYCF711/magpie-officeace, MIT). Turn on *Auto check-in*
+for OfficeAce under **Settings → Usage → Plugins**.
 
 **Known limits.**
 
@@ -352,76 +325,6 @@ under **Settings → Usage → Plugins**.
 | `retryDelays` | `[2000,4000,6000,8000,10000]` | retry waits in ms (the last repeats) |
 | `queueBudgetMs` | `300000` | how long to wait in the gateway's queue |
 | `thinking` | `true` | `false` stops adding `thinking: { type: "enabled" }` |
-| `sm4` | `true` | `false` stops sealing the chat body with SM4-GCM (see below) |
-| `clientVersion` | *(the installed IDE)* | a version to claim; `""` claims none, which also stops sealing (see 客户端身份) |
-
-### SM4-GCM transport encryption (CodeArts Agent 26.11.200)
-
-Since the 26.11.200 client, the kernel encrypts its `/api/v2/chat/completions`
-body with SM4-GCM and asks for an encrypted SSE answer (measured from the
-kernel: `Transport security hook enabled sm4=true`, encrypt paths
-`["/api/v2/chat/completions"]`). Keys come from
-`POST /api/v1/security/key-exchange`: the client sends an ECDH P-256 public key
-and gets the server's back with a `keyId`; the SHA-256 head of the shared
-secret is the SM4 key. A sealed request carries `X-Encrypt-Algo: sm4-gcm`,
-`X-Encrypt-Key-Id`, `X-Encrypt-Iv`, `X-Encrypt-Tag` and `X-Encrypt-Ts`, sends
-`application/octet-stream` (the Content-Type is part of the signature, so the
-request is re-signed), and authenticates `${method}|${path}|${timestamp}` as
-AAD. Each answer chunk is `iv:tag:ciphertext` (base64) with AAD
-`${keyId}|${chunkIndex}`.
-
-It is **on by default**, because it is the only path the real client takes: a
-measured chat went out sealed and came back sealed, with no plaintext bypass for
-`/api/v2/chat/completions`. A sealed call spends one key-exchange request (cached
-for 2 hours), and a failed negotiation — or a sealed call the gateway refuses —
-falls back to plaintext automatically (the client's own `fallbackOnFailure`),
-retrying once after dropping the cached key. Only a refusal the seal can be blamed
-for falls back: a session cap (any `TM.*` code), a queue answer, a spent quota, a
-stale credential or a server fault goes on as it came, because a plaintext copy would
-spend a second request on an account already at its limit and drop a key that still
-works. Only `/api/v2/chat/completions` is sealed and every other signed call stays
-plaintext. Sealing also needs a version to claim: a request that names no client build
-goes out plaintext, since the only build that seals names its own version (see
-客户端身份). Node's OpenSSL has no `sm4-gcm` cipher, so GCM is built here from
-`sm4-ecb`/`sm4-ctr` with no dependency added; its GHASH is verified against NIST's
-AES-GCM vectors and, where the runtime still has the cipher, its keystream against
-Node's `sm4-ctr`.
-
-To keep the old plaintext behaviour, set `sm4: false`:
-
-```sh
-magpie plugin options codearts '{"sm4": false}'
-```
-
-The `X-Language` header is configured by the environment variable `MAGPIE_CODEARTS_LOCALE`
-(default `zh-cn`, the IDE's language it follows), not by a plugin option.
-
-### Login fingerprint (matching the installed IDE)
-
-The portal sees `plugin-name`, `plugin-version` and `theme` on the OAuth authorize URL. The real
-IDE does not pin the version: its authentication extension reads its own `package.json` version, so
-a hard-coded one goes stale on the next upgrade and reads as "not the real client". Of the three
-values, **only `plugin-version` is read from the IDE**; `plugin-name` and `theme` are not read from
-the IDE — they are fixed (`snap_AIIDE` / `2`) unless you override them with the env vars below. The
-plugin resolves each value, in order, from (1) its env var, (2) for the version only, the installed
-IDE's `huaweicloud.authentication` extension manifest, (3) the historical fallback
-(`snap_AIIDE` / `5.2.0` / `2`). The install is found on its own — the env var, then the
-Windows uninstall entry, then the usual place on macOS and Linux — so nobody has to set
-anything; the env var only overrides what is found. On startup the plugin logs the resolved value and its source
-(`service: codearts`) so a mis-set directory is visible rather than a silent fallback.
-
-| Env var | Default | What it does |
-|---|---|---|
-| `MAGPIE_CODEARTS_IDE_DIR` | _(found automatically)_ | Install root of the CodeArts Agent IDE. Found from the env var, else the Windows uninstall entry (`InstallLocation`), else `/Applications/CodeArts Agent.app/Contents` (macOS) or `/opt/codearts-agent` and `/usr/share/codearts-agent` (Linux). The auth extension's `package.json` is then read from `resources/app/extensions/huaweicloud.authentication` (exact id or `<id>.*`/`<id>-*`). Set it only to point at an install those places miss. |
-| `MAGPIE_CODEARTS_PLUGIN_NAME` | `snap_AIIDE` | Override the `plugin-name` sent on the authorize URL. |
-| `MAGPIE_CODEARTS_PLUGIN_VERSION` | from the found IDE's auth extension, else `5.2.0` | Override the `plugin-version`. |
-| `MAGPIE_CODEARTS_THEME` | `2` | Override `theme` (`activeColorTheme.kind`: 1 = Light, 2 = Dark). The plugin does **not** read the host's current theme; use this to match a Light-theme IDE. |
-| `MAGPIE_CODEARTS_CLIENT_VERSION` | the found IDE's `product.json`, else the IDE version in the kernel file name; with neither, nothing is claimed (those headers are left off) | What chat claims as `plugin-version` / `ide-version`. Overrides the discovery. |
-| `MAGPIE_CODEARTS_CLIENT_IP` | the host's own private IPv4 | `off` leaves `client-ip` off — for use behind a proxy, where the address this host sees is not the one the request leaves from. An IPv4 written here is sent as it is, for a machine whose several private addresses need one picked. |
-
-Resolution is cached for the life of the process, so an IDE upgrade or an env change takes effect
-after a restart. To confirm what is in use, sign in once and read the `service: codearts`
-`plugin-version=… (source)` line in magpie's log.
 
 ## Credits
 
@@ -464,6 +367,16 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
   文件不存在、读不了、写了一半或凭据不全都算「未知」：不提供这个方式，或登录失败并说明原因（不含任何密钥）。
   这种登录没有 refresh token，续期是等 IDE 自己续期后重新读它的文件，绝不走 STS；IDE 还没续期时续期只是暂时失败（`503`，保留登录）。
   账号标识是 IDE 的 `domainId`。
+- **用本机的 CodeArts Desktop 登录**（0.3.31 起）：码道桌面端（就是 Electron 那个，跟上面的码道 IDE 不是同一个程序）
+  把登录放在 Electron 的 safeStorage 里，所以本机装了桌面端且已登录时，多一个登录方式，不开浏览器。
+  桌面端的存储在 `%APPDATA%\codearts`：`Local State` 的 `os_crypt.encrypted_key` 是用 DPAPI 为当前 Windows 用户
+  封起来的 32 字节 AES 钥匙，`secretStorage\*.enc` 是 base64 的 `v10` + 12 字节 nonce + AES-256-GCM 密文与 tag；
+  解开后是 `session.accessKey` / `secretKey` / `securityToken`、`domainId`、`expiresAt` 和 `stationType`（`HC` 是大陆站）。
+  只支持 Windows：那里的钥匙是 DPAPI 封的，macOS（Keychain）和 Linux（libsecret）的存储本插件不读。
+  这些文件是桌面端自己的：插件只读、从不写，并且**故意不花掉**它那个 refresh token——STS 的 refresh token 只能用一次，
+  在这里花掉会把桌面端本身注销掉。这种登录的续期是等桌面端自己续期后重读这些文件（它运行时大约每两小时续一次），
+  绝不走 STS。存储不存在、读不了或凭据不全都算「未知」：不提供这个方式，或登录失败并说明原因（不含任何密钥）。
+  账号标识是桌面端的 `domainId`。
 - **国际站**（0.3.10 起，#998）：国际站凭据（`stationType: "international"`）只发往
   `snap-access.ap-southeast-1.myhuaweicloud.com`，国内凭据只发往国内主机。token 套餐显示为一个窗口：
   `start_date`–`end_date` 内 `package_token_amount` 中已用的 `usage_token_num`，套餐名取 `package_name_en`。
@@ -482,15 +395,29 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
   只对流式回答计量积分），调用方要非流式时折叠回 JSON；默认注入 `thinking: { type: "enabled" }`，思考与
   正文分开；200 里内嵌的错误换算为 `429` / `400` / `502` 并带厂商原话；码道只接受不超过 64 个字符的工具名，
   更长的（如 MCP 工具名）发出时缩为前 55 个字符 + `_` + 8 位 SHA-256，回答（流式与非流式）里的工具调用再换回原名。
-  0.2.4 起所有模型都声明为只收文本（码道对图片回 `InferHub.001001020.406`「The request model is not multimodal」），
+  码道 0.2.9 的 agent kernel 在 `multimodalModels` 里声明了五个可收图片的模型（`deepseek-v4.1-flash-1017`、
+  `glm-5.3-flash`、`deepseek-v4.1-flash`、`kimi-k3.1-pro`、`kimi-k3`；2026-11-23 实测），它们声明为
+  `modalities.input: ["text", "image"]`；kernel 也是把图片以 data URL 发到同一个 `/api/v2/chat/completions`，
+  五个模型都能读图。其余模型仍声明为只收文本（码道对图片回 `InferHub.001001020.406`「The request model is not multimodal」），
   magpie 会替模型描述图片或把图片略去；这个拒绝不论放在 200 里还是带别的状态码，都换算为 `400`，而不是让智能体反复重试的 `502`。
-- **X-Language**（0.3.24 起）：所有签名请求都带同一个 `X-Language`，在**签名之后**设置，因此不进入 `SignedHeaders`。它跟随 IDE 语言（默认 `zh-cn`），不随站点——真实内核在国际站、中文 IDE 下发的也是 `zh-cn`。英文 IDE 用环境变量 `MAGPIE_CODEARTS_LOCALE=en-us` 覆盖。对话请求不发 `lang`、`Chat-Id`、`Session-Id`，会话只认 `x-ot-session-id`。
-- **客户端身份**（0.3.25 起，0.3.27 补齐）：每个对话请求带上真实内核自报的身份，取自 `[header-debug] full headers` 实测：`x-ot-client-type: IDE`、`x-ot-client-version`、`plugin-name: codemate_vscode`、`plugin-version`、`ide-name: VSCode`、`ide-version`、`x-ot-function: agent-claw`、`model-id`/`model-name`（显示名，URL 编码）、`user-msg-id` 与 `created-time`、`User-Agent: opencode/<内核build>`，以及本机私网 IPv4 的 `client-ip`。这些都在签名之后设置，不进入 `SignedHeaders`。
-  只发这些：内核的 provider 会按一张白名单重建请求头（`getInferhubHcHeaders` 返回的是重建出的集合，不是与调用方头的合并），所以对话请求上的每一个 `x-…` 头都要在白名单里，其余一律删掉——`x-message-id`、`x-session-affinity`、`x-session-user-message`、`X-Encrypt-Capable` 在 `_existingHeaders` 里有、在 `full headers` 里没有，真客户端从不发它们。`User-Agent` 是唯一保留的 SDK 自带头，因为它在真客户端里是传输层的默认值，值同样是 `opencode/<内核build>`。
-- **id 的形态**（0.3.27 起）：内核铸造的每个 id 都是 `<prefix>_` + 12 位小写 hex + 14 位 base62（前缀后共 26 个字符），而 hex 段是 `(毫秒 * 4096 + 同毫秒计数)` 取低 48 位——也就是创建时刻。所以会话 id 是 `ses_` + 26、消息 id 是 `msg_` + 26，且头能解回一个刚刚的时间；24 位、32 位 hex，或头解不回时间的 id，一眼就不是这个客户端发的。会话 id 的头在会话期内不动（按账号记住）。
-- **trace 与消息 id 的粒度是一回合，不是一请求**（0.3.27 起）：实测同一轮工具循环连发 6 次请求，`x-ot-trace-id` 与 `user-msg-id` 六次全同，只有 `x-ot-span-id` 和 `x-snap-traceid` 的 `_` 后缀每次变（`messageCount` 从 4 一路涨到 22）。magpie 的 `chat.headers` 钩子不给消息 id（`message.id` 恒为空串），所以回合从请求体本身读：**最后一条 user 消息 + 历史里 user 消息的条数**——工具循环里两者都不动，出现新的 user 消息时两者都变。回合 id 按内容寻址保存在账号状态里（至多 128 个，最久未用的先淘汰），所以一轮对话结束后再回来仍拿回同一组 id；历史在回合中途被压缩（条数变少、最后一条 user 消息不变）时也认作同一回合，不会中途换 id。
-  **版本号只从本机 IDE 的 `resources/app/product.json`、内核文件名或 `MAGPIE_CODEARTS_CLIENT_VERSION` 取；读不到时，`plugin-version`/`ide-version`/`x-ot-client-version` 全部不发，并且这条请求不加密**——自称老客户端（不报版本）却做 26.11.200 才有的加密，是真实客户端绝不会出现的组合；缺一个头只算版本差异。
-- **一个对话一个上游会话**（0.3.25 起）：真实内核把对话 ID 放在 `x-ot-session-id`，所以每个对话各占账号三个会话额度中的一个，而不是全账号共用一个 id。账号维护至多三个 id 的池：对话活跃期间及静默 `90` 秒内保持自己的 id（网关会持有已结束的会话约一分钟），之后才可能把槽位让给别的对话——这样第 4 个对话也不会开出网关会拒绝的会话（`TM.00001041`）。
+  码道的内容审核（`InferHub.ModelArts.81011.403`「抱歉，我无法提供关于您提问内容的建议…」）拒绝的是这一轮请求的内容，
+  不是账号，同一账号下一次请求照常回答。0.3.30 起它不论放在 200 里还是带别的状态码，都换算为错误类型
+  `content_filter` 的 `400`（附码道原话和错误码），magpie 会交给路由组的下一个成员，不让账号休息；
+  其中的 `.403` 不会触发续期，也不会把登录标为过期。
+- **403 不都是登录失效**：只有码道客户端自己当作 token 缺失或过期的错误码
+  `APIG.0613`、`DEV.00000001`～`DEV.00000003` 会把登录标为失效；其他普通 403
+  （鉴权、免费时长、无项目，例如 `TM.00001005`、`TM.00001021`、`TM.00020025`、
+  `TM.00020007`）保留登录（`NOT_IN_WHITELIST`）。WAF 的 `TM.00000001`（或正文含
+  `网络繁忙`）换算为保留登录的 503。聊天路径上，带临时凭据失效信息的 403
+  （`APIG.0301`、`APIG.0307`、`APIG.0602`、`security token has expired`、
+  `verify ak sk signature fail`）会先走 STS 续期：续期成功则重发一次；STS 明确
+  判定 refresh token 永久失效才标记登录失效；STS 暂时不可用或暂时失败则是保留
+  登录的 503。普通权限 403 不会触发续期。内容审核拒绝
+  （`InferHub.ModelArts.81011.403`）另按 `400 content_filter` 处理（见上）。
+  0.3.32 起（#1900）每个请求都带码道客户端自己对话时的 user-agent `ai-sdk/provider-utils/4.0.21 runtime/bun/1.4.4`
+  （取自 CodeArts Agent 26.11.200 的 agent kernel），不再带调用方的：华为的 WAF 对 `magpie/<版本>` 一律回
+  `403 TM.00000001`「网络繁忙，请稍后重试」。这个 `403` 拒绝的是请求而不是账号，换算为保留登录的 `503`，
+  magpie 改问下一个账号或成员，不再显示成要重新登录。
 - **用量与签到**：总积分决定账号是否可用，其余积分桶只做明细；另有每日免费额度窗口。各批积分的到期
   时间读自码道控制台同一批接口，读不到时退回插件的签到账本 `~/.config/magpie/codearts-checkins.json`
   （这部分仍在用更多账号验证，请以控制台为准）。`auth.checkin` 与客户端「限时福利 → 每日领取」一致
@@ -498,7 +425,8 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
   活动列表里标题为签到/每日（`签到` / `每日`）的每一个可领活动都会领取：普通每日签到和赛事附带的
   每日签到（例如小红书 Skill 创新赛的每日 1000 积分，2026-11-11–12-05）是同一列表里的不同活动，赛事的一次性报名礼
   留给用户自己领；没报名该赛事的账号，赛事签到不可领，会被跳过，普通每日签到仍照常领取，
-  日期取自服务端活动列表的 `extra.endTime`，代码里没有写死，活动结束后自然不再领取，
+  日期取自服务端活动列表的 `extra.endTime`，代码里没有写死，活动结束后自然不再领取；
+  当天已在客户端等处领过的，返回 `done` 并带上活动列表里写的当日积分（`benefitAmount`），卡片照样显示领到多少，
   在 **设置 → 用量 → Plugins** 打开「每日自动签到」即可。
 - **OfficeAce（第二个供应商）**：officeace 卡片提供与 CodeArts 卡片相同的「华为云登录」，账号体系是同一套：
   码道的 STS 三元组能签 OfficeAce 的订阅接口（V11-HMAC）并通过它的 CLAW 权限校验，反之 OfficeAce 的三元组也能签
@@ -520,22 +448,27 @@ measurements and code of [HuHong-Tao](https://github.com/yuweihao17/codearts/pul
 - **OfficeAce 的模型**：目录 `/v2/models` 是注册表（26 条，多数对话时回 `404 ModelArts.81009 Invalid model`），
   插件只保留计费清单（`/v1/model-token-rates`，9 条）里的，并永不列出三个实测必 404 的 id；倍率表读取失败时保留上
   一份好表（空表会让不可调的 id 全部回到用户面前）；未登录时用 10 个内置模型兜底。模型名带上倍率（`GLM-5.3 · x0.18`），
-  上游 `model_name` 的尾部换行会去掉。
+  上游 `model_name` 的尾部换行会去掉。目录读取被拒（`401`/`403`，华为在 `client-permission-validate` 换发 Basic 对子，
+  另一个客户端续期就作废这一份）**只回退静态表，不当登录失效**：这条读的是 MaaS 的 Basic 对子，聊天会自己续期后照常
+  200，真失效由聊天、用量与签到各自的 401 / `signIn: "expired"` 去说。
 - **OfficeAce 的请求**：MaaS 要 `Authorization: Basic base64(appKey:appSecret)`，插件把 SDK 的 Bearer 改写掉，
   去掉 `officeace/` 前缀，发到凭据里自带的 MaaS 地址（为空时用官方直连）。`401`（或 4xx 但报文点名这对 Basic 凭据）
   会先续期一次再重发，**但只有续期真的换了这对凭据时才重发**。已登录但没开通 MaaS 的账号会得到一条说清原因的 `400`，
   不会把空的 Basic 头发给上游。
 - **OfficeAce 的用量与签到**：`/v1/subscription` 中所有未过期套餐桶（`skus[].quotas`）和活动桶（`bonus_skus`）
-  汇总成唯一参与路由的「总积分」窗口，各桶只作为 `aside` 明细展示；`.trial` 桶没有到期时间就不显示；
+  汇总成唯一参与路由的「总积分」窗口，各桶只作为 `aside` 明细展示。窗口名不带余额（余额在显示的数值里），
+  每个桶就用它的套餐名或活动名，同名的桶再按北京到期日区分，这样多个账号的「总积分」能合计；`.trial` 桶没有到期时间就不显示；
   已过期的桶收进折叠区且不参与有效余额汇总。「总积分」用仍有余额的桶里最早到期者作为 `runsOutAt`，
   并把同一北京自然日到期的余额合为 `runsOut`；如果所有桶都已过期，仍保留一个已用尽的总积分窗口来暂停账号。签到是每个北京自然日一次
   `POST /v1/subscription/bonus/claim`：2xx 但 `bonus_skus` 为空是「今日已无新增可领」（`done`），不是失败。
+  没有开通套餐的账号（`403 OfficeAce.11020604` 未订购套餐，即从没开通过免费「个人体验版」的新账号）回答「不符合签到条件」，
+  并提示先在果办（OfficeAce）客户端的套餐页免费开通「个人体验版」（¥0），再点「立即签到」。插件不会替用户开通：
+  果办客户端也只在用户点套餐页的免费开通按钮时才开通，下单（哪怕 0 元）应由用户自己决定（#1682）。
 - **已知限制**：STS 的 refresh_token 只能用一次。本包的每张卡各自登录、各自持有一条记录与一个 token，所以两张卡
   互不影响；**续期只写被续的那条记录**，因此用户删掉的账号永远不会被写回来（无论它此前有没有被列出/使用过、
   有没有重启）。老 `officeace-auth` 记录同样只按自己的链续期。两个 magpie 进程同时续期同一个账号仍可能撞车，
   输的一方重试，只有 token 一直是被消费状态才标记需重新登录。
   另外，`officeace-auth` 与本包不能同时服务 `officeace` 这个 provider id，magpie 会让你选一个，装之前先卸掉旧的。
-- **登录指纹跟随本机 IDE**：OAuth 授权 URL 上的 `plugin-name`/`plugin-version`/`theme` 是客户端身份指纹。真实 IDE 不写死版本——它发的是认证扩展自己 `package.json` 的版本；写死（如 5.2.0）会在 IDE 升级后过时。**三项里只有 `plugin-version` 会从 IDE 读取**，`plugin-name`/`theme` 固定为 `snap_AIIDE`/`2`（可用环境变量覆盖；插件不读取宿主当前主题）。**安装位置自动发现，不需要任何人设置环境变量**：先看 `MAGPIE_CODEARTS_IDE_DIR`，再读 Windows 卸载项里的 `InstallLocation`，macOS 试 `/Applications/CodeArts Agent.app/Contents`，Linux 试 `/opt/codearts-agent`、`/usr/share/codearts-agent`；找到后从其 `huaweicloud.authentication` 扩展的 `package.json` 取版本。chat 版本头还有更省事的兜底：内核文件名里直接带着 IDE 版本（`AgentKernel_<x>_26_11_200_<build>.exe`）。都读不到才省略（绝不猜）。解析结果（值+来源）会写进 `service: codearts` 日志；按进程缓存，IDE 升级或改环境变量需重启生效。可用 `MAGPIE_CODEARTS_PLUGIN_NAME`、`MAGPIE_CODEARTS_PLUGIN_VERSION`、`MAGPIE_CODEARTS_THEME`（1=浅色，2=深色）单独覆盖任一项。
 - **致谢**：原作者 [yuweihao17](https://github.com/yuweihao17/codearts)；HuHong-Tao、ReachForStar 的
   实测与实现；CodeArts 渠道的原作者 [iJetLi](https://gitee.com/iJetLi)（[deepseek-harness-codearts](https://gitee.com/iJetLi/deepseek-harness-codearts)），
   以及转载它的 [Ebony-Vinyl/dsh-our-free-model](https://github.com/Ebony-Vinyl/dsh-our-free-model)。

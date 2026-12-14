@@ -10,12 +10,12 @@
 // those of its current desktop app (see SITES' app, cli and appName).
 
 import { createHash, randomBytes } from "node:crypto"
-import { execFile, execFileSync } from "node:child_process"
-import { closeSync, createReadStream, openSync, readFileSync, readdirSync, readSync, statSync } from "node:fs"
-import { createRequire } from "node:module"
+import { closeSync, createReadStream, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { arch, cpus, homedir, hostname, release, totalmem, userInfo } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { createGunzip, gzipSync } from "node:zlib"
+import { createRequire } from "node:module"
+import { execFile, execFileSync } from "node:child_process"
 
 // SIGN_IN is how a browser sign-in waits for WorkBuddy to confirm it:
 // asking every poll ms for at most total ms, each ask given ask ms to be
@@ -79,18 +79,12 @@ const AI_MODELS = [
   ["minimax-m3", "MiniMax-M3", 512000],
 ]
 
-// The desktop build and the @genie/agent-cli it bundles. Both move with every
-// update, so MAGPIE_WORKBUDDY_DIR can point at the installed app — then the
-// versions come from resources/install-manifest.json's appVersion and
-// resources/app.asar.unpacked/cli/package.json's version, and follow an upgrade
-// without editing this file. Either can also be overridden outright. The
-// constants are the last measured values (WorkBuddy 5.12.3, CLI 2.181.0 on
-// 2026-12-06, whose runtime User-Agent reads
-// `WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0`) and answer when nothing is
-// configured, which keeps a test or a host without the app deterministic.
+
+// Where the installed app is, when someone says so: MAGPIE_WORKBUDDY_DIR. The
+// versions above are per site; this package's device work reads the install
+// (its QIMEI cache, its product.json, its TuringShield bridge) when it is set.
 const WORKBUDDY_DIR_ENV = "MAGPIE_WORKBUDDY_DIR"
-const WORKBUDDY_APP_VERSION = "5.13.1"
-const WORKBUDDY_CLI_VERSION = "2.185.0"
+const workbuddyDir = () => String(process.env[WORKBUDDY_DIR_ENV] ?? "").trim()
 
 const readPackageJson = (file) => {
   try {
@@ -101,357 +95,11 @@ const readPackageJson = (file) => {
   }
 }
 
-// Where the app is, when someone says so: MAGPIE_WORKBUDDY_DIR (for example a
-// Windows install root such as "<drive>:\\<WorkBuddy>"). Unset means the
-// constants answer instead.
-const workbuddyDir = () => String(process.env[WORKBUDDY_DIR_ENV] ?? "").trim()
-
-/** The app's own version, from the manifest its installer left; "" when unread. */
-function installedAppVersion(dir) {
-  if (!dir) return ""
-  return String(readPackageJson(join(dir, "resources", "install-manifest.json"))?.appVersion ?? "").trim()
-}
-
-/** The bundled CLI's version, from the package it ships; "" when unread. */
-function installedCliVersion(dir) {
-  if (!dir) return ""
-  return String(readPackageJson(join(dir, "resources", "app.asar.unpacked", "cli", "package.json"))?.version ?? "").trim()
-}
-
-// Reading the installed app is opt-in: MAGPIE_WORKBUDDY_DIR names it, and then
-// both versions follow that app instead of the constants. Unset, the constants
-// answer — so a test or a host without the app is deterministic, and an upgrade
-// is picked up by setting the variable rather than by editing this file.
-const appVersion = () => process.env.MAGPIE_WORKBUDDY_APP_VERSION?.trim() || installedAppVersion(workbuddyDir()) || WORKBUDDY_APP_VERSION
-const cliVersion = () => process.env.MAGPIE_WORKBUDDY_CLI_VERSION?.trim() || installedCliVersion(workbuddyDir()) || WORKBUDDY_CLI_VERSION
-
-// The CLI's chat sets X-Private-Data from its model-optimization switch: it is
-// "false" when resolveModelOptimizationEnabled() is true, which is
-// `!enterprise && (productDefault ?? true)` — on a personal account, on by
-// default. So "false" is what a personal account's client sends; an enterprise
-// one would send "true". MAGPIE_WORKBUDDY_PRIVATE_DATA overrides either way.
-const PRIVATE_DATA_ENV = "MAGPIE_WORKBUDDY_PRIVATE_DATA"
-function privateDataFlag() {
-  const v = String(process.env[PRIVATE_DATA_ENV] ?? "").trim().toLowerCase()
-  return v === "true" || v === "false" ? v : "false"
-}
-
-// The client identity WorkBuddy's desktop app puts on the requests it makes
-// itself (client-identity.js, read on 5.11.3, 2026-12-01): X-Client-Product is
-// "workbuddy-desktop" unless the app names another, X-Client-Platform is its
-// own word for the OS ("macos" | "windows" | "linux"), and X-Client-Version is
-// the app's version. A value the app's toSafeHeaderValue would refuse (a
-// space, a separator) is dropped rather than sent in another shape.
-const CLIENT_PRODUCT = "workbuddy-desktop"
-const CLIENT_PLATFORMS = { darwin: "macos", win32: "windows", linux: "linux" }
-
-function safeHeaderValue(v) {
-  const s = String(v ?? "").trim()
-  return s && /^[\x20-\x7E]+$/.test(s) && !/[;,()<>@:\\"[\]?={}]/.test(s) ? s.replace(/\s+/g, "-") : ""
-}
-
-function clientIdentityHeaders() {
-  const out = { "X-Client-Product": CLIENT_PRODUCT }
-  const platform = CLIENT_PLATFORMS[process.platform]
-  if (platform) out["X-Client-Platform"] = platform
-  const version = safeHeaderValue(appVersion())
-  if (version) out["X-Client-Version"] = version
-  return out
-}
-
-// X-Device-Id-List and X-Custom-Channel-Id are what WorkBuddy's desktop app
-// adds from its auth-state provider (WorkbuddyAuthStateHeaderProvider, read
-// again on 5.12.3, 2026-12-06): the channel id is the literal "unknown", and
-// the list holds the app's own QIMEI id plus, since 5.12.3, the app-store
-// click id it attributes a download by — {qimei36} and {clickId,
-// mediaCode: "yyb"}, sent when either is there and left out only when both
-// are missing. The QIMEI id is read from the cache the app keeps
-// (~/.workbuddy/qimei-cache.json, read only, never written here), else
-// computed through the app's own SDK (koffi → resources/qimei.dll, the
-// "0WIN070JLSH64IEE" win32 key its product.json names) when
-// MAGPIE_WORKBUDDY_DIR points at an install. MAGPIE_WORKBUDDY_DEVICE_ID names
-// one outright, for a host that has neither. The click id is yybClickId()'s;
-// CODEBUDDY_YYB_CLICK_ID names that one.
-const DEVICE_ID_ENV = "MAGPIE_WORKBUDDY_DEVICE_ID"
-const DEVICE_CHANNEL_ID = "unknown"
-const QIMEI_APP_KEY = { darwin: "0MAC070JLSCWV1CM", win32: "0WIN070JLSH64IEE" }
-const device = { id: undefined, started: false }
-
-const qimeiCacheFile = () => join(homedir(), ".workbuddy", "qimei-cache.json")
-
-function cachedQimei36() {
-  try {
-    const parsed = JSON.parse(readFileSync(qimeiCacheFile(), "utf8"))
-    return typeof parsed?.qimei36 === "string" && parsed.qimei36.trim() ? parsed.qimei36.trim() : undefined
-  } catch {
-    return undefined
-  }
-}
-
-function qimeiAppKey(dir) {
-  const product = readPackageJson(join(dir, "resources", "app.asar.unpacked", "cli", "product.json"))
-  const named = product?.config?.qimei36AppKey?.[process.platform]
-  const key = typeof named === "string" && named.trim() ? named.trim() : QIMEI_APP_KEY[process.platform] ?? ""
-  return key
-}
-
-// startQimei resolves the id once, off the request's way: a request that goes
-// out before it settles travels without the header, as a chat WorkBuddy's own
-// client sends before its SDK answered does.
-function startQimei() {
-  if (device.started) return
-  device.started = true
-  const given = String(process.env[DEVICE_ID_ENV] ?? "").trim()
-  if (given) {
-    device.id = given
-    return
-  }
-  const cached = cachedQimei36()
-  if (cached) {
-    device.id = cached
-    return
-  }
+/** The installed app's own version, from the manifest its installer left. */
+function appVersion() {
   const dir = workbuddyDir()
-  const appKey = dir ? qimeiAppKey(dir) : ""
-  if (!dir || !appKey) return
-  const entry = join(dir, "resources", "app.asar.unpacked", "node_modules", "@tencent", "qimei-node", "src",
-    process.platform === "win32" ? "win" : "mac", "index.js")
-  try {
-    const loaded = createRequire(import.meta.url)(entry)
-    const Qimei = loaded?.default ?? loaded
-    const sdk = new Qimei({ appKey, dllPath: join(dir, "resources", "qimei.dll"), appVersion: appVersion() })
-    Promise.resolve(sdk.getQimei36())
-      .then((id) => {
-        const value = typeof id === "string" ? id.trim() : ""
-        if (value) device.id = value
-      })
-      .catch(() => {})
-  } catch {
-    // no SDK to ask here (another platform, an install without it): no header
-  }
-}
-
-// yybClickId is the app-store click id the desktop reads for attribution
-// (YybClickIdProviderImpl, 5.12.3): CODEBUDDY_YYB_CLICK_ID when set, else, on
-// Windows, the YybClickId value under HKCU then HKLM's Software\<name>, where
-// <name> is the product's win32RegValueName or applicationName ("WorkBuddy").
-// It is read once; a host without the value sends none, as the app does.
-const CLICK_ID_ENV = "CODEBUDDY_YYB_CLICK_ID"
-const click = { id: undefined, read: false }
-
-function yybClickId() {
-  if (click.read) return click.id
-  click.read = true
-  const given = String(process.env[CLICK_ID_ENV] ?? "").trim()
-  if (given) {
-    click.id = given
-    return click.id
-  }
-  if (process.platform !== "win32") return click.id
-  const name = "WorkBuddy"
-  for (const hive of ["HKCU", "HKLM"]) {
-    try {
-      const out = execFileSync("reg", ["query", `${hive}\\Software\\${name}`, "/v", "YybClickId"], {
-        encoding: "utf8",
-        timeout: 3000,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "ignore"],
-      })
-      const said = /YybClickId\s+REG_SZ\s+(.+)/.exec(String(out))
-      if (said && said[1].trim()) {
-        click.id = said[1].trim()
-        return click.id
-      }
-    } catch {
-      // no such value here: try the next hive
-    }
-  }
-  return click.id
-}
-
-// deviceHeaders is the auth-state provider's two headers. Its list carries the
-// device id and, since 5.12.3, the app-store click id too: the provider builds
-// {qimei36} and {clickId, mediaCode: "yyb"} and sends the list when either is
-// there, leaving it out only when both are missing.
-function deviceHeaders() {
-  startQimei()
-  const out = { "X-Custom-Channel-Id": DEVICE_CHANNEL_ID }
-  const qimei = device.id
-  const clicked = yybClickId()
-  if (qimei || clicked) {
-    out["X-Device-Id-List"] = JSON.stringify({
-      ...(qimei ? { qimei36: qimei } : {}),
-      ...(clicked ? { clickId: clicked, mediaCode: "yyb" } : {}),
-    })
-  }
-  return out
-}
-
-// X-Device-Token is the TuringShield token WorkBuddy's desktop app asks its own
-// N-API bridge for before a prompt (turing-sdk.js: configure(channelId,
-// productName, productVersion), then fetchDeviceToken) and sends on its
-// requests; its check-in attaches it by name (account.js'
-// getCheckinRequestHeaders), which is what a claim turned away while the
-// credits still read may be missing. 5.11.3's product.json names channelId
-// 109144, the token is refreshed every five minutes
-// (DEFAULT_REFRESH_INTERVAL_MS) and asked again on a miss. It is asked for in a
-// child node rather than loaded here: a native DLL is not something to put in
-// the host's own process, and a crash there must not take a chat with it.
-// MAGPIE_WORKBUDDY_DEVICE_TOKEN names one outright.
-const DEVICE_TOKEN_ENV = "MAGPIE_WORKBUDDY_DEVICE_TOKEN"
-const TURING_CHANNEL_ID = 109144
-const TURING_TTL_MS = 5 * 60 * 1000
-const TURING_ASK_MS = 25 * 1000
-const turing = { token: "", at: 0, asking: false }
-
-function turingChannelId(dir) {
-  const product = dir ? readPackageJson(join(dir, "resources", "app.asar.unpacked", "cli", "product.json")) : undefined
-  const named = product?.config?.turingSdk?.channelId
-  return Number.isInteger(named) && named > 0 && named <= 2147483647 ? named : TURING_CHANNEL_ID
-}
-
-function turingBridgeFile(dir) {
-  return join(dir, "resources", "app.asar.unpacked", "native", "turing-sdk", "index.cjs")
-}
-
-// askTuring makes the app's own bridge call in a child node, which prints one
-// JSON line back: the token, or why there is none.
-function askTuring(dir, channelId, done) {
-  const script = [
-    `const bridge = require(${JSON.stringify(turingBridgeFile(dir))})`,
-    `if (!bridge.isSupported()) { process.stdout.write(JSON.stringify({ ok: false, error: bridge.getLoadError() }) + "\\n"); process.exit(0) }`,
-    `bridge.configure(${channelId}, "WorkBuddy", ${JSON.stringify(appVersion())})`,
-    `bridge.fetchDeviceToken({ usingCachedMessage: true, includesOutdatedMessage: true, includesDeviceInfo: true, timeoutMs: 15000 })`,
-    `  .then((t) => process.stdout.write(JSON.stringify({ ok: true, token: String(t) }) + "\\n"))`,
-    `  .catch((e) => process.stdout.write(JSON.stringify({ ok: false, error: String((e && e.message) || e) }) + "\\n"))`,
-  ].join("\n")
-  try {
-    execFile(process.execPath, ["-e", script], { timeout: TURING_ASK_MS, windowsHide: true }, (err, stdout) => {
-      if (err) {
-        done("")
-        return
-      }
-      const lines = String(stdout ?? "").trim().split("\n")
-      for (let i = lines.length - 1; i >= 0; i--) {
-        try {
-          const said = JSON.parse(lines[i])
-          done(said?.ok && typeof said.token === "string" && said.token.trim() ? said.token.trim() : "")
-          return
-        } catch {}
-      }
-      done("")
-    })
-  } catch {
-    done("")
-  }
-}
-
-// startTuring asks once at a time. A failure is retried no sooner than the
-// token's own five minutes, so an install without the SDK costs one spawn, not
-// one per request.
-function startTuring() {
-  if (turing.asking) return
-  const dir = workbuddyDir()
-  if (!dir) return
-  try {
-    statSync(turingBridgeFile(dir))
-  } catch {
-    turing.at = Date.now()
-    return
-  }
-  turing.asking = true
-  askTuring(dir, turingChannelId(dir), (token) => {
-    turing.asking = false
-    if (token) {
-      turing.token = token
-      turing.at = Date.now()
-    } else {
-      // held back for the token's own life, so a broken bridge is not asked on
-      // every request
-      turing.at = Date.now()
-    }
-  })
-}
-
-// deviceToken is the token to send, "" until one is known. A cached token is
-// sent while it lasts and asked for again in the background once its five
-// minutes are up, as the app sends its own cached one.
-function deviceToken() {
-  const given = String(process.env[DEVICE_TOKEN_ENV] ?? "").trim()
-  if (given) return given
-  if (!turing.token || Date.now() - turing.at >= TURING_TTL_MS) startTuring()
-  return turing.token
-}
-
-// traceHeaders is the correlation WorkBuddy's own gateway requests carry
-// (applyTraceHeaders, 5.11.3): one trace id per request, in a W3C traceparent,
-// its b3 spelling, the three X-B3 headers and X-Trace-ID.
-function traceHeaders() {
-  const trace = randomBytes(16).toString("hex")
-  const span = randomBytes(8).toString("hex")
-  return {
-    traceparent: `00-${trace}-${span}-01`,
-    b3: `${trace}-${span}-1-${randomBytes(8).toString("hex")}`,
-    "X-B3-TraceId": trace,
-    "X-B3-SpanId": span,
-    "X-B3-Sampled": "1",
-    "X-Trace-ID": trace,
-  }
-}
-
-// cache_retention and reasoning_summary are the two fields WorkBuddy's own
-// client adds to a chat it sends (resolveCacheRetention;
-// injectReasoningSummaryIfNeeded, 5.11.3): the prompt-cache window, "long"
-// unless the CLI's CODEBUDDY_DISABLE_PROMPT_CACHING_1H says "short", and
-// "auto" for a chat whose thinking is on. Both are OFF here by default, and
-// deliberately: a chat's bytes are pinned against 0.1.43 (sent.test.mjs) and a
-// long one is parsed once and never written out whole (oneparse.test.mjs,
-// plugins#461), so a body field added by default rewrites every chat. Set
-// MAGPIE_WORKBUDDY_CACHE_RETENTION to long|short (or on) and
-// MAGPIE_WORKBUDDY_REASONING_SUMMARY to auto to send them; they then go in as
-// bytes, before the object's closing brace, so the one-parse rule holds.
-const CACHE_RETENTION_ENV = "MAGPIE_WORKBUDDY_CACHE_RETENTION"
-const REASONING_SUMMARY_ENV = "MAGPIE_WORKBUDDY_REASONING_SUMMARY"
-const CACHE_OFF_ENV = "CODEBUDDY_DISABLE_PROMPT_CACHING_1H"
-
-// cacheRetention is the window to name, "" when the switch is off: the value
-// named, or the CLI's own default when it says "on".
-function cacheRetention() {
-  const named = String(process.env[CACHE_RETENTION_ENV] ?? "").trim().toLowerCase()
-  if (named === "long" || named === "short") return named
-  if (named !== "on" && named !== "1" && named !== "true") return ""
-  const off = String(process.env[CACHE_OFF_ENV] ?? "").trim().toLowerCase()
-  return off === "1" || off === "true" ? "short" : "long"
-}
-
-// bodyFields is what the two switches ask to add to a chat, and nothing when
-// they are off, the caller named its own, or the chat names no effort to
-// summarise.
-function bodyFields(chat) {
-  const out = {}
-  if (!chat || typeof chat !== "object") return out
-  if (chat.cache_retention === undefined) {
-    const retain = cacheRetention()
-    if (retain) out.cache_retention = retain
-  }
-  if (chat.reasoning_summary === undefined && namesEffort(chat) && String(process.env[REASONING_SUMMARY_ENV] ?? "").trim().toLowerCase() === "auto") {
-    out.reasoning_summary = "auto"
-  }
-  return out
-}
-
-// withFields is a chat body, as text, with fields set as its last ones and
-// every byte it had kept: they go in before the object's closing brace, as
-// withVars sets extra_vars, so a long chat is still read once and never
-// written out whole for them.
-function withFields(body, fields) {
-  const keys = Object.keys(fields)
-  if (typeof body !== "string" || !keys.length) return body
-  const i = body.lastIndexOf("}")
-  if (i < 0) return body
-  const open = /\{\s*$/.test(body.slice(0, i))
-  const tail = keys.map((k) => JSON.stringify(k) + ":" + JSON.stringify(fields[k])).join(",")
-  return body.slice(0, i) + (open ? "" : ",") + tail + "}" + body.slice(i + 1)
+  if (!dir) return SITES.workbuddy.app
+  return String(readPackageJson(join(dir, "resources", "install-manifest.json"))?.appVersion ?? "").trim() || SITES.workbuddy.app
 }
 
 const SITES = {
@@ -464,10 +112,11 @@ const SITES = {
     ai: false,
     // the desktop app the requests are WorkBuddy's own client's of: its
     // version, its bundled CLI's (@genie/agent-cli), and the CLI's
-    // product.json applicationName. Read from the installed desktop app; see
-    // appVersion()/cliVersion() above.
-    app: appVersion(),
-    cli: cliVersion(),
+    // product.json applicationName. Read from WorkBuddy 5.12.3.45538627
+    // (CLI 2.181.0, product.json applicationName WorkBuddy), the update
+    // feed's current build on 2026-12-11 (plugins#2312).
+    app: "5.13.1",
+    cli: "2.185.0",
     appName: "WorkBuddy",
     // 5.9's CLI says on each chat where the agent runs; the desktop's own
     // is "local-agent" (X-Agent-Runtime, absent in 5.8)
@@ -486,19 +135,21 @@ const SITES = {
     authID: "workbuddy-desktop-ai",
     platform: "workbuddy-ai",
     ai: true,
-    // WorkBuddy AI: the same desktop build and the same bundled CLI as the
-    // China build (byte for byte but for product.json, and the same Electron);
-    // its desktop puts agentRuntime local-agent in the prompt meta as the China
-    // build's does. Read from the installed desktop app; see appVersion().
-    app: appVersion(),
-    cli: cliVersion(),
+    // WorkBuddy AI 5.12.4.46031840, its update feed's current build on
+    // 2026-12-11 (plugins#2312): the same CLI version as the China build's
+    // 5.12.3 (2.181.0, the same OpenAI SDK chunk byte for byte), its
+    // product.json applicationName workbuddy-ai, and the same Electron
+    // (37.10.3); its desktop puts agentRuntime local-agent in the prompt
+    // meta as the China build's does
+    app: "5.12.4",
+    cli: "2.181.0",
     appName: "workbuddy-ai",
     runtime: "local-agent",
     keys: "https://www.workbuddy.ai/profile/keys",
     models: AI_MODELS,
     // models whose images WorkBuddy AI drops though its config says they
-    // take them (see textOnly)
-    noImages: /^glm-/,
+    // take them (see textOnly): the ids a chat was seen to filter, by name
+    noImages: new Set(["glm-5.3", "glm-5.2"]),
   },
 }
 
@@ -535,8 +186,20 @@ const OFF_TAKEN = new Set(["deepseek-v4.1-flash", "deepseek-v4.1-flash-sg"])
 // AI's GLM models alone. Said text-only, magpie's image-describing model
 // reads the image for them; a user who said the model takes images keeps
 // their own answer (magpie's settings, over what this list says).
+//
+// The list names those three ids, not every id starting glm-: on 2026-12-06
+// the config listed glm-5.4 supportsImages: true, and a chat to it with a
+// flat red, white or blue PNG named the colour, without the reminder
+// (ruan-cat, plugins#2108). A GLM model the list doesn't name follows its
+// config's supportsImages, as every other model does.
+//
+// glm-5.3-flash left the list on 2026-12-07: with the image part really
+// sent (a per-model override), a 64x64 red PNG with a dark digit 4 came
+// back "4", HTTP 200, without the reminder (ruan-cat, plugins#2108). The
+// 10-13 filtering was not seen again. glm-5.3 and glm-5.2 weren't retested
+// with an image part, so they stay.
 function textOnly(site, model) {
-  return !!site.noImages?.test(model)
+  return !!site.noImages?.has(model)
 }
 
 const NPM = "@ai-sdk/openai-compatible"
@@ -640,41 +303,13 @@ function endpointOf(site, a) {
 
 // at is site with a's endpoint (endpointOf): the same site when that is
 // the site's own.
-// Every account identity this process has seen for a site. A renewal writes the
-// site's own record key only while the site has one account: with a second one,
-// that key is where the first account's record sits, and writing it replaces its
-// credentials — measured, two imported sign-ins leave one key for both, and the
-// second renewal overwrote the first account's record and left the second's spent
-// refresh token in the other.
-const seenIdentities = new Map()
-function noteIdentity(site, uid) {
-  const id = str(uid)
-  if (!id) return
-  const set = seenIdentities.get(site.id) ?? new Set()
-  set.add(id)
-  seenIdentities.set(site.id, set)
-}
-/** The key this account's record may be written back to, "" when it may not. */
-function recordKeyToWrite(site, a) {
-  const known = seenIdentities.get(site.id)
-  const id = str(a?.uid)
-  if (id) noteIdentity(site, id)
-  // One account (or none known yet): the site's own key is where it lives.
-  return !known || known.size <= 1 ? site.id : ""
-}
-
 const atHosts = new Map()
 function at(site, a) {
   const end = endpointOf(site, a)
   if (end === site.endpoint) return site
   const key = site.id + "\n" + end
   let s = atHosts.get(key)
-  if (!s) {
-    // Bounded: one entry per (site, enterprise endpoint) for the life of the
-    // process, and nothing else ever took one out.
-    if (atHosts.size >= 64) atHosts.delete(atHosts.keys().next().value)
-    atHosts.set(key, (s = { ...site, endpoint: end }))
-  }
+  if (!s) atHosts.set(key, (s = { ...site, endpoint: end }))
   return s
 }
 
@@ -760,6 +395,33 @@ function ahead(a) {
 const renewing = new Map()
 const renewed = new Map()
 
+// refusedRefresh is each refresh token WorkBuddy turned away
+// (refreshRefused), by site and the token, with the error it gave and,
+// once a request's 401 led to it (reissued), the access token refused
+// with it. A revoked sign-in stays revoked: spent again, the refresh token
+// is refused again, and every request magpie still routes to the account
+// sent its chat (megabytes) and spent the dead token once more, 2 to 4
+// seconds a try before the next account (plugins#2156: one account tried
+// at 21:13, 21:58 and 22:10 after its 12153 at 19:36, and four requests at
+// once each spending another's). Such a token is not spent again, and a
+// request with that access token is answered as signed out unsent. A new
+// sign-in has other tokens, and isn't held by this.
+const refusedRefresh = new Map()
+const refusedKey = (site, refresh) => site.id + "\n" + refresh
+function refusedOnce(site, a, e) {
+  if (!a?.refresh) return
+  const k = refusedKey(site, a.refresh)
+  refusedRefresh.set(k, { ...refusedRefresh.get(k), e })
+  if (refusedRefresh.size > 64) refusedRefresh.delete(refusedRefresh.keys().next().value)
+}
+// refusedSignIn is why a, a stored sign-in, is known refused: its access
+// token was refused and its refresh token turned away; undefined when not.
+function refusedSignIn(site, a) {
+  if (!a?.refresh || !a.access || a.source === "desktop" || a.source === "key") return undefined
+  const r = refusedRefresh.get(refusedKey(site, a.refresh))
+  return r?.access === a.access ? r.why : undefined
+}
+
 // aheadHeld is each sign-in whose ahead renewal failed, by site and the
 // refresh token it spends: as the reference project's keepalive records a
 // failed refresh and tries it again later rather than dropping the account,
@@ -782,13 +444,38 @@ function refreshable(a) {
 
 // renew spends a's refresh token, once: those who come while it runs, or
 // within KEEP_RENEWED_MS of it, get what it gave. save keeps the result.
-function renew(site, a, save) {
+// Given magpie's client, a renewal in a request is made under the
+// account's renewal lock (inLock): another host of magpie's renews the
+// same sign-in under it, and WorkBuddy, which spends a refresh token once,
+// revoked the whole sign-in when both spent it (12153 "refresh token
+// revoked": plugins#332, plugins#2156, yetone/magpie#8763). Under the lock
+// the sign-in as stored is read again, and one another host renewed and
+// saved meanwhile is taken rather than spent again. magpie's auth.refresh
+// (refreshed) holds the lock already and passes no client.
+function renew(site, a, save, client) {
   const key = site.id + "\n" + a.refresh
+  const refused = refusedRefresh.get(key)
+  if (refused) return Promise.reject(Object.assign(new WBError(refused.e.message, refused.e.code, refused.e.status, refused.e.said), { known: true }))
   const done = renewed.get(key)
-  // A result whose record could not be written keeps answering however old it is:
-  // the record still holds the token this renewal spent, and nothing else has the
-  // new one.
-  if (done && (done.unsaved || Date.now() - done.at < KEEP_RENEWED_MS)) return Promise.resolve(merged(a, done.next))
+  if (done && Date.now() - done.at < KEEP_RENEWED_MS) return Promise.resolve(merged(a, done.next))
+  const r = renewing.get(key)
+  if (r) return r.then((next) => merged(a, next))
+  if (!client) return spend(site, a, save, key).then((next) => merged(a, next))
+  // the spend is shared (renewing) only once the lock is held: magpie's
+  // own renewal, holding it, then never waits on one waiting for it
+  return inLock(client, site, async (stored) => {
+    // stored holds a token this host spent itself when its save failed
+    // (unsavedSignIns): a is newer then, and stored isn't taken
+    const spentHere = (r) => unsavedSignIns.has(site.id + "\n" + r) || renewed.has(site.id + "\n" + r)
+    if (stored?.type === "oauth" && stored.access && stored.refresh && stored.refresh !== a.refresh && !spentHere(stored.refresh)) return merged(a, stored)
+    const done = renewed.get(key)
+    if (done && Date.now() - done.at < KEEP_RENEWED_MS) return merged(a, done.next)
+    return merged(a, await spend(site, a, save, key))
+  })
+}
+
+// spend is renew's refresh of a, one at a time per refresh token.
+function spend(site, a, save, key) {
   let r = renewing.get(key)
   if (!r) {
     r = (async () => {
@@ -797,22 +484,43 @@ function renew(site, a, save) {
         "X-Auth-Refresh-Source": "plugin",
         "X-Domain": domainOf(site, a),
         ...enterpriseHeaders(a),
-      }, {})
+      }, {}).catch((e) => {
+        if (refreshRefused(e)) refusedOnce(site, a, e)
+        throw e
+      })
       if (!got?.accessToken) throw Object.assign(new Error("WorkBuddy gave no refreshed token"), { bare: true })
       const next = merge(a, got)
-      const changedTokens = renewedTokens(a, next)
-      const saved = changedTokens ? (await save?.(next)) !== false : true
-      renewed.set(key, { next, at: Date.now(), ...(saved ? {} : { unsaved: true }) })
-      // What has stopped answering for the old refresh token is dropped with the
-      // new one: the map holds credentials, spent tokens included, and nothing
-      // else ever took them out. An entry whose record could not be written is
-      // kept: it is the only copy of those tokens now.
-      for (const [k, v] of renewed) if (!v.unsaved && Date.now() - v.at >= KEEP_RENEWED_MS) renewed.delete(k)
+      renewed.set(key, { next, at: Date.now() })
+      // saved only when WorkBuddy gave another token: a refresh that hands
+      // back the same one changes nothing worth a save, and a save in a
+      // models listing has magpie read every sign-in again (plugins#1670)
+      if (renewedTokens(a, next)) await save?.(next)
       return next
     })().finally(() => renewing.delete(key))
     renewing.set(key, r)
   }
-  return r.then((next) => merged(a, next))
+  return r
+}
+
+// inLock runs fn(stored) holding magpie's renewal lock of the account
+// (client.auth.lock), stored being its sign-in as saved now. Without one
+// (OpenCode, a magpie before it, whose client answers a method it lacks
+// with a stub that never calls fn, or a lock that failed before fn ran)
+// fn runs as before, with nothing stored.
+async function inLock(client, site, fn) {
+  const lock = client?.auth?.lock
+  if (typeof lock !== "function") return fn(undefined)
+  let ran = false
+  let out
+  try {
+    await lock.call(client.auth, { path: { id: site.id } }, async (stored) => {
+      ran = true
+      out = await fn(stored)
+    })
+  } catch (e) {
+    if (ran) throw e
+  }
+  return ran ? out : fn(undefined)
 }
 
 // renewedTokens is whether next, what a refresh of a gave, holds another
@@ -841,15 +549,13 @@ const unsavedSignIns = new Map()
 // is refused at the next renewal and the account signed out (plugins#1909).
 // One that fails is said in magpie's log and kept by spent, the refresh
 // token it replaced. true when saved, false when not.
-async function saveRenewed(site, client, next, spent, account) {
+async function saveRenewed(site, client, next, spent) {
   if (typeof client?.auth?.set !== "function") return undefined
   let why
   for (let i = 0; i < 3; i++) {
     if (i) await sleep(100 * i)
     try {
-      const key = account ? recordKeyToWrite(site, account) : site.id
-      if (!key) return false
-      await client.auth.set({ path: { id: key }, body: next })
+      await client.auth.set({ path: { id: site.id }, body: next })
       return true
     } catch (e) {
       why = e
@@ -892,7 +598,7 @@ async function fresh(site, client, a) {
   const unsaved = client && a?.source !== "desktop" ? unsavedFor(site, a) : undefined
   if (unsaved) {
     a = merged(a, unsaved.next)
-    if (await saveRenewed(site, client, a, undefined, a)) for (const k of unsaved.keys) unsavedSignIns.delete(k)
+    if (await saveRenewed(site, client, a)) for (const k of unsaved.keys) unsavedSignIns.delete(k)
   }
   const early = !stale(a)
   const key = aheadKey(site, a)
@@ -903,7 +609,7 @@ async function fresh(site, client, a) {
     throw new Error("this WorkBuddy account is signed out; sign in again")
   }
   try {
-    const next = await renew(site, a, (next) => saveRenewed(site, client, next, a.refresh, a))
+    const next = await renew(site, a, (next) => saveRenewed(site, client, next, a.refresh), client)
     // an ahead renewal that gave the same access token back renewed
     // nothing: it is held as a failed one is, so the next use (a listing
     // of models, a request) doesn't ask WorkBuddy again at once
@@ -912,10 +618,28 @@ async function fresh(site, client, a) {
     return next
   } catch (e) {
     if (early) aheadFailed(key)
-    if (a.access) return a
+    if (a.access) {
+      await keptSaid(site, client, e, early)
+      return a
+    }
     if (e?.bare) throw e
     throw new Error(`WorkBuddy token refresh: ${e?.said ?? e?.message ?? e}`)
   }
+}
+
+// keptSaid puts a renewal that failed, its access token gone on with, in
+// magpie's log: unsaid, a sign-in that couldn't be renewed for days (a
+// proxy resetting the connection, a revoked refresh token, 12153) was
+// first seen when WorkBuddy signed it out (plugins#2156). WorkBuddy's own
+// words, its HTTP status and code, or the network's error code; no token.
+async function keptSaid(site, client, e, early) {
+  const net = e?.cause?.code ?? e?.code
+  const why = `${e?.message ?? e}${!(e instanceof WBError) && typeof net === "string" && !String(e?.message).includes(net) ? ` (${net})` : ""}`
+  const when = early ? "ahead of its end" : "near its end"
+  const next = early ? "tried again after a wait" : "tried again at the next request"
+  try {
+    await client?.app?.log?.({ body: { service: site.id, level: "warn", message: `renewing the ${site.name} sign-in ${when} failed: ${why}; its current access token is kept, and renewal is ${next}` } })
+  } catch {}
 }
 
 // refreshed is what magpie's auth.refresh gives for a browser sign-in:
@@ -958,6 +682,11 @@ async function refreshed(site, auth) {
 // when only some of the group is there. The gate below used to give the China
 // build none of the client's headers, so every China-build request was
 // attribution-less.
+//
+// No X-Wb-Uid: in 5.12.3 and WorkBuddy AI 5.12.4 only two requests carry it
+// (the CLI's WebFetch API call, fetchContentViaApi, and the desktop's
+// knowledge-search tool), never a chat, the model list or a usage call, so a
+// chat with it would differ from the client's (plugins#2312).
 function sign(site, a, headers) {
   headers.set("Authorization", "Bearer " + a.access)
   headers.set("X-User-Id", a.uid ?? "")
@@ -977,12 +706,10 @@ function sign(site, a, headers) {
   headers.set("X-Agent-Purpose", "conversation")
   headers.set("X-IDE-Name", "WorkBuddy")
   headers.set("X-IDE-Version", site.app)
-  // The CLI's chat carries this too: "false" while model optimization is on,
-  // which is the default on a personal account (see privateDataFlag).
-  headers.set("X-Private-Data", privateDataFlag())
-  // the app's own client identity and device (see clientIdentityHeaders and
-  // deviceHeaders): both builds send them from providers, not per endpoint
-  for (const [k, v] of Object.entries(clientIdentityHeaders())) headers.set(k, v)
+
+  // the app's own client identity, its device and the TuringShield token:
+  // providers in WorkBuddy's client rather than per-endpoint headers
+  for (const [k, v] of Object.entries(clientIdentityHeaders(site))) headers.set(k, v)
   for (const [k, v] of Object.entries(deviceHeaders())) headers.set(k, v)
   const token = deviceToken()
   if (token) headers.set("X-Device-Token", token)
@@ -994,14 +721,319 @@ function sign(site, a, headers) {
 // buildUserAgent puts the platform (CLIENT_INFO_PLATFORM "WorkBuddy", at
 // the app's version) first, then the CLI's applicationName at the same
 // version, then CLIENT_INFO_USER_AGENT_EXTENSION, "CLI/<its version>".
+
+// ---- this fork's client emulation -------------------------------------------
+// WorkBuddy's desktop app puts more on a request than the headers above: its
+// own client identity, the device its auth-state provider adds, the
+// TuringShield token, a trace, and the gateway's two. Read off WorkBuddy
+// 5.13.1 (CLI 2.185.0) on 2026-12-14; each is described where it is built.
+
+// client-identity.js: the app's own product, platform word and version.
+const CLIENT_PRODUCT = "workbuddy-desktop"
+const CLIENT_PLATFORMS = { darwin: "macos", win32: "windows", linux: "linux" }
+
+function safeHeaderValue(v) {
+  const s = String(v ?? "").trim()
+  return s && /^[\x20-\x7E]+$/.test(s) && !/[;,()<>@:\\"[\]?={}]/.test(s) ? s.replace(/\s+/g, "-") : ""
+}
+
+function clientIdentityHeaders(site) {
+  const out = { "X-Client-Product": CLIENT_PRODUCT }
+  const platform = CLIENT_PLATFORMS[process.platform]
+  if (platform) out["X-Client-Platform"] = platform
+  const version = safeHeaderValue(site?.app)
+  if (version) out["X-Client-Version"] = version
+  return out
+}
+
+// X-Device-Id-List / X-Custom-Channel-Id: the auth-state provider's two, with
+// the QIMEI id from the app's own cache (~/.workbuddy/qimei-cache.json, read
+// only) or its SDK when MAGPIE_WORKBUDDY_DIR points at an install, and, since
+// 5.12.3, the app-store click id — {qimei36} plus {clickId, mediaCode: "yyb"},
+// the list sent when either is there.
+const DEVICE_ID_ENV = "MAGPIE_WORKBUDDY_DEVICE_ID"
+const DEVICE_CHANNEL_ID = "unknown"
+const QIMEI_APP_KEY = { darwin: "0MAC070JLSCWV1CM", win32: "0WIN070JLSH64IEE" }
+const device = { id: undefined, started: false }
+
+const qimeiCacheFile = () => join(homedir(), ".workbuddy", "qimei-cache.json")
+
+function cachedQimei36() {
+  try {
+    const parsed = JSON.parse(readFileSync(qimeiCacheFile(), "utf8"))
+    return typeof parsed?.qimei36 === "string" && parsed.qimei36.trim() ? parsed.qimei36.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function qimeiAppKey(dir) {
+  const product = readPackageJson(join(dir, "resources", "app.asar.unpacked", "cli", "product.json"))
+  const named = product?.config?.qimei36AppKey?.[process.platform]
+  return typeof named === "string" && named.trim() ? named.trim() : QIMEI_APP_KEY[process.platform] ?? ""
+}
+
+function startQimei() {
+  if (device.started) return
+  device.started = true
+  const given = String(process.env[DEVICE_ID_ENV] ?? "").trim()
+  if (given) {
+    device.id = given
+    return
+  }
+  const cached = cachedQimei36()
+  if (cached) {
+    device.id = cached
+    return
+  }
+  const dir = workbuddyDir()
+  const appKey = dir ? qimeiAppKey(dir) : ""
+  if (!dir || !appKey) return
+  const entry = join(dir, "resources", "app.asar.unpacked", "node_modules", "@tencent", "qimei-node", "src",
+    process.platform === "win32" ? "win" : "mac", "index.js")
+  try {
+    const loaded = createRequire(import.meta.url)(entry)
+    const Qimei = loaded?.default ?? loaded
+    const sdk = new Qimei({ appKey, dllPath: join(dir, "resources", "qimei.dll"), appVersion: appVersion() })
+    Promise.resolve(sdk.getQimei36())
+      .then((id) => {
+        const value = typeof id === "string" ? id.trim() : ""
+        if (value) device.id = value
+      })
+      .catch(() => {})
+  } catch {}
+}
+
+const CLICK_ID_ENV = "CODEBUDDY_YYB_CLICK_ID"
+const click = { id: undefined, read: false }
+
+function yybClickId() {
+  if (click.read) return click.id
+  click.read = true
+  const given = String(process.env[CLICK_ID_ENV] ?? "").trim()
+  if (given) {
+    click.id = given
+    return click.id
+  }
+  if (process.platform !== "win32") return click.id
+  for (const hive of ["HKCU", "HKLM"]) {
+    try {
+      const out = execFileSync("reg", ["query", `${hive}\\Software\\WorkBuddy`, "/v", "YybClickId"], {
+        encoding: "utf8",
+        timeout: 3000,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+      const said = /YybClickId\s+REG_SZ\s+(.+)/.exec(String(out))
+      if (said && said[1].trim()) {
+        click.id = said[1].trim()
+        return click.id
+      }
+    } catch {}
+  }
+  return click.id
+}
+
+function deviceHeaders() {
+  startQimei()
+  const out = { "X-Custom-Channel-Id": DEVICE_CHANNEL_ID }
+  const qimei = device.id
+  const clicked = yybClickId()
+  if (qimei || clicked) {
+    out["X-Device-Id-List"] = JSON.stringify({
+      ...(qimei ? { qimei36: qimei } : {}),
+      ...(clicked ? { clickId: clicked, mediaCode: "yyb" } : {}),
+    })
+  }
+  return out
+}
+
+// X-Device-Token: the TuringShield token, asked of the app's own N-API bridge
+// in a child node (turing-sdk.js: configure(channelId, productName,
+// productVersion) then fetchDeviceToken), channelId 109144, five minutes.
+const DEVICE_TOKEN_ENV = "MAGPIE_WORKBUDDY_DEVICE_TOKEN"
+const TURING_CHANNEL_ID = 109144
+const TURING_TTL_MS = 5 * 60 * 1000
+const TURING_ASK_MS = 25 * 1000
+const turing = { token: "", at: 0, asking: false }
+
+function turingChannelId(dir) {
+  const product = dir ? readPackageJson(join(dir, "resources", "app.asar.unpacked", "cli", "product.json")) : undefined
+  const named = product?.config?.turingSdk?.channelId
+  return Number.isInteger(named) && named > 0 && named <= 2147483647 ? named : TURING_CHANNEL_ID
+}
+
+const turingBridgeFile = (dir) => join(dir, "resources", "app.asar.unpacked", "native", "turing-sdk", "index.cjs")
+
+function askTuring(dir, channelId, done) {
+  const script = [
+    `const bridge = require(${JSON.stringify(turingBridgeFile(dir))})`,
+    `if (!bridge.isSupported()) { process.stdout.write(JSON.stringify({ ok: false, error: bridge.getLoadError() }) + "\\n"); process.exit(0) }`,
+    `bridge.configure(${channelId}, "WorkBuddy", ${JSON.stringify(appVersion())})`,
+    `bridge.fetchDeviceToken({ usingCachedMessage: true, includesOutdatedMessage: true, includesDeviceInfo: true, timeoutMs: 15000 })`,
+    `  .then((t) => process.stdout.write(JSON.stringify({ ok: true, token: String(t) }) + "\\n"))`,
+    `  .catch((e) => process.stdout.write(JSON.stringify({ ok: false, error: String((e && e.message) || e) }) + "\\n"))`,
+  ].join(eol)
+  try {
+    execFile(process.execPath, ["-e", script], { timeout: TURING_ASK_MS, windowsHide: true }, (err, stdout) => {
+      if (err) {
+        done("")
+        return
+      }
+      const lines = String(stdout ?? "").trim().split(/\r?\n/)
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const said = JSON.parse(lines[i])
+          done(said?.ok && typeof said.token === "string" && said.token.trim() ? said.token.trim() : "")
+          return
+        } catch {}
+      }
+      done("")
+    })
+  } catch {
+    done("")
+  }
+}
+
+function startTuring() {
+  if (turing.asking) return
+  const dir = workbuddyDir()
+  if (!dir) return
+  try {
+    statSync(turingBridgeFile(dir))
+  } catch {
+    turing.at = Date.now()
+    return
+  }
+  turing.asking = true
+  askTuring(dir, turingChannelId(dir), (token) => {
+    turing.asking = false
+    turing.at = Date.now()
+    if (token) turing.token = token
+  })
+}
+
+function deviceToken() {
+  const given = String(process.env[DEVICE_TOKEN_ENV] ?? "").trim()
+  if (given) return given
+  if (!turing.token || Date.now() - turing.at >= TURING_TTL_MS) startTuring()
+  return turing.token
+}
+
+// applyTraceHeaders: one trace per request, in the gateway's own spellings.
+function traceHeaders() {
+  const trace = randomBytes(16).toString("hex")
+  const span = randomBytes(8).toString("hex")
+  return {
+    traceparent: `00-${trace}-${span}-01`,
+    b3: `${trace}-${span}-1-${randomBytes(8).toString("hex")}`,
+    "X-B3-TraceId": trace,
+    "X-B3-SpanId": span,
+    "X-B3-Sampled": "1",
+    "X-Trace-ID": trace,
+  }
+}
+
+// cache_retention / reasoning_summary: the CLI's two body fields, off unless
+// MAGPIE_WORKBUDDY_CACHE_RETENTION / MAGPIE_WORKBUDDY_REASONING_SUMMARY ask,
+// and set in as bytes so a long chat is still parsed once and not rewritten.
+const CACHE_RETENTION_ENV = "MAGPIE_WORKBUDDY_CACHE_RETENTION"
+const REASONING_SUMMARY_ENV = "MAGPIE_WORKBUDDY_REASONING_SUMMARY"
+const CACHE_OFF_ENV = "CODEBUDDY_DISABLE_PROMPT_CACHING_1H"
+
+function cacheRetention() {
+  const named = String(process.env[CACHE_RETENTION_ENV] ?? "").trim().toLowerCase()
+  if (named === "long" || named === "short") return named
+  if (named !== "on" && named !== "1" && named !== "true") return ""
+  const off = String(process.env[CACHE_OFF_ENV] ?? "").trim().toLowerCase()
+  return off === "1" || off === "true" ? "short" : "long"
+}
+
+function bodyFields(chat) {
+  const out = {}
+  if (!chat || typeof chat !== "object") return out
+  if (chat.cache_retention === undefined) {
+    const retain = cacheRetention()
+    if (retain) out.cache_retention = retain
+  }
+  if (chat.reasoning_summary === undefined && namesEffort(chat) && String(process.env[REASONING_SUMMARY_ENV] ?? "").trim().toLowerCase() === "auto") {
+    out.reasoning_summary = "auto"
+  }
+  return out
+}
+
+function withFields(body, fields) {
+  const keys = Object.keys(fields)
+  if (typeof body !== "string" || !keys.length) return body
+  const i = body.lastIndexOf("}")
+  if (i < 0) return body
+  const open = /\{\s*$/.test(body.slice(0, i))
+  const tail = keys.map((k) => JSON.stringify(k) + ":" + JSON.stringify(fields[k])).join(",")
+  return body.slice(0, i) + (open ? "" : ",") + tail + "}" + body.slice(i + 1)
+}
+
+// The enterprise's custom-model policy: GET
+// /v2/enterprises/<id>/member-custom-model-policy/user-check, 1.5s, five
+// minutes cached, thirty seconds fail-open, a 401 as allowed, and only while
+// productFeatures.EnableEnterpriseCustomModelPolicy is on.
+const POLICY_TTL_MS = 5 * 60 * 1000
+const POLICY_FAIL_OPEN_MS = 30 * 1000
+const POLICY_ASK_MS = 1500
+const policies = new Map()
+
+const policyKey = (site, a) => `${site.id}|${a?.enterpriseId ?? ""}|${a?.uid ?? ""}`
+
+async function customModelPolicy(site, a) {
+  const key = policyKey(site, a)
+  const hit = policies.get(key)
+  if (hit && Date.now() - hit.at < (hit.failOpen ? POLICY_FAIL_OPEN_MS : POLICY_TTL_MS)) return hit
+  const keep = (reason, failOpen) => ({ allowed: true, reason, failOpen })
+  let told = keep()
+  if (a?.enterpriseId) {
+    const headers = new Headers()
+    sign(site, a, headers)
+    headers.set("Accept", "application/json")
+    const path = `/v2/enterprises/${encodeURIComponent(a.enterpriseId)}/member-custom-model-policy/user-check`
+    try {
+      const res = await fetch(endpointOf(site, a) + path, { headers, signal: AbortSignal.timeout(POLICY_ASK_MS) })
+      if (res.status === 401) told = keep("unauthorized", false)
+      else if (!res.ok) told = keep(`HTTP ${res.status}`, true)
+      else {
+        const env = await res.json().catch(() => null)
+        const data = env && typeof env === "object" && env.data && typeof env.data === "object" ? env.data : env
+        if (env && typeof env.code === "number" && env.code !== 0) told = keep(`code ${env.code}`, true)
+        else if (!data || typeof data.allowed !== "boolean") told = keep("no answer shape", true)
+        else {
+          const reason = typeof data.reason === "string" ? data.reason : undefined
+          told = { allowed: data.allowed === true && reason !== "INVALID_MODE", reason, failOpen: false }
+        }
+      }
+    } catch (e) {
+      const why = e?.name === "TimeoutError" || e?.name === "AbortError" ? "timed out" : String(e?.message ?? e)
+      told = keep(why, true)
+    }
+  }
+  const out = { ...told, at: Date.now() }
+  if (policies.size > 64) policies.clear()
+  policies.set(key, out)
+  return out
+}
+
+async function mayUseCustomModels(site, a, cfg) {
+  if (!a?.enterpriseId) return { allowed: true, reason: "personal" }
+  if (cfg?.productFeatures?.EnableEnterpriseCustomModelPolicy !== true) return { allowed: true, reason: "feature off" }
+  return customModelPolicy(site, a)
+}
+
 function cliAgent(site) {
   return `WorkBuddy/${site.app} ${site.appName}/${site.app} CLI/${site.cli}`
 }
 
 // OPENAI_SDK and NODE are what the CLI's chats go out through: the OpenAI
-// SDK it bundles (openai 6.25.0) and the Node its Electron runs it on
+// SDK it bundles (7.39.0 in CLI 2.181.0's lazy chunk, X-Stainless-Package-
+// Version; 6.25.0 in 2.165.0) and the Node its Electron runs it on
 // (Electron 37.10.3, ELECTRON_RUN_AS_NODE).
-const OPENAI_SDK = "6.25.0"
+const OPENAI_SDK = "7.39.0"
 const NODE = "v22.21.1"
 const SDK_OS = { darwin: "MacOS", win32: "Windows", linux: "Linux", freebsd: "FreeBSD", openbsd: "OpenBSD", android: "Android" }
 const SDK_ARCH = { x64: "x64", arm64: "arm64", arm: "arm", ia32: "x32", x32: "x32" }
@@ -1012,28 +1044,50 @@ const SDK_ARCH = { x64: "x64", arm64: "arm64", arm: "arm", ia32: "x32", x32: "x3
 // the runtime where a build sends one, and the OpenAI SDK's own headers,
 // which the CLI's fetch passes on. Its client has a 1200s timeout and
 // no retries of its own.
-// The cap the CLI's own client has, and the one this package claims in
-// `X-Stainless-Timeout`: a request with no signal of its own is bounded by it.
-const STAINLESS_TIMEOUT_S = 1200
+//
+// X-Private-Data is "true" on each of them, the value WorkBuddy's client
+// sends when the user's data is not to be used to optimize its models
+// (plugins#2313). CLI 2.181.0's getCustomHeaders sets it on every model
+// request from the "model optimization" setting ("false" when it is on,
+// "true" when it is off, and always "true" for an enterprise, where it is
+// forced off), and applyPrivateDataHeaderPolicy takes it off a request to
+// a custom model (isCustomModelRequest: an id starting "custom:" or
+// "custom-local:") or one sent with the internal headers skipped. The
+// plugin sends the value that keeps the data out, whatever the agent put
+// there. The model list, the usage calls and the speech routes go without
+// it, as the client's do: nothing else in the CLI sets it, and the
+// desktop's own requests carry it only on its image proxy (VlmUpstream).
+//
+// A custom model's request goes without X-Agent-Intent too: the CLI sets
+// it again only where shouldApplyInternalModelRequestHeaders holds (never
+// for a custom model), and the transformRequest it adds for a custom model
+// drops X-Private-Data and X-Agent-Intent both, whatever was set before
+// (plugins#2320). sign() sets the intent, so this runs after every sign()
+// of a chat.
+//
+// customModel is whether WorkBuddy's CLI takes model as a custom one by its
+// id (isCustomModelRequest: CUSTOM_MODEL_ID_PREFIX "custom:", an
+// enterprise's own model, or CUSTOM_LOCAL_MODEL_PREFIX "custom-local:").
+const customModel = (model) => typeof model === "string" && /^custom(-local)?:/.test(model)
 
 function chatHeaders(site, headers, model) {
+  if (customModel(model)) {
+    headers.delete("X-Private-Data")
+    headers.delete("X-Agent-Intent")
+  } else headers.set("X-Private-Data", "true")
   headers.set("X-Agent-Type", "main")
-  // 2.185.0 names the core that makes the call, on every conversation
-  // request ("agent-cli" for the CLI's own); the desktop's own gateway
-  // path carries no such header, so it belongs with the CLI-only ones
-  headers.set("X-Agent-Core", "agent-cli")
   if (site.runtime) headers.set("X-Agent-Runtime", site.runtime)
   else headers.delete("X-Agent-Runtime")
-  // the gateway's own two, as its model requests carry them (applyGatewayHeaders
-  // and the model header it fills in, 5.11.3): every request asks as a gateway
-  // client, and X-Model-ID names the model it is for when one is known
+  // 2.185.0 names the core that makes the call; the gateway asks with
+  // x-codebuddy-request, names the model in X-Model-ID, and carries a trace
+  headers.set("X-Agent-Core", "agent-cli")
   headers.set("x-codebuddy-request", "1")
   if (typeof model === "string" && model.trim()) headers.set("X-Model-ID", model)
   else headers.delete("X-Model-ID")
   for (const [k, v] of Object.entries(traceHeaders())) headers.set(k, v)
   headers.set("Accept", "application/json")
   headers.set("X-Stainless-Retry-Count", "0")
-  headers.set("X-Stainless-Timeout", String(STAINLESS_TIMEOUT_S))
+  headers.set("X-Stainless-Timeout", "1200")
   headers.set("X-Stainless-Lang", "js")
   headers.set("X-Stainless-Package-Version", OPENAI_SDK)
   headers.set("X-Stainless-OS", SDK_OS[process.platform] ?? (process.platform ? `Other:${process.platform}` : "Unknown"))
@@ -1145,10 +1199,142 @@ function accountName(who, ent) {
 // from the chat.headers hook to the loader's fetch. It goes no further.
 const SESSION = "x-magpie-workbuddy-session"
 
+// STATE_FILE keeps what one run learned that shapes a chat's bytes, for the
+// next: the salt the ids are made with, and per site the system prompts
+// sent moved (refusedSystems) or with a comma (commaSystems) and the models
+// given a reply after tool results (endsAfterTools). A conversation goes on
+// after magpie restarts (an update, a quit and a start) as the cache holds
+// it: unscientific-9 on Discord, magpie v0.1.5810, one account and one
+// DeepSeek Harness conversation, 387,584 cached tokens before an update and
+// 640 after. A system prompt is kept as its digest, not its words. The
+// file is the user's alone (0600). OPENCODE_WORKBUDDY_STATE names another
+// file; a test run (NODE_ENV=test) keeps none unless it names one, so no
+// test reads or writes the user's.
+const STATE_KEEP = 256
+const STATE_FILE = stateFile()
+
+function stateFile(env = process.env, home = homedir()) {
+  if (env.OPENCODE_WORKBUDDY_STATE) return env.OPENCODE_WORKBUDDY_STATE
+  if (env.NODE_ENV === "test") return ""
+  const data = env.XDG_DATA_HOME || (process.platform === "win32" ? env.LOCALAPPDATA || join(home, "AppData", "Local") : join(home, ".local", "share"))
+  return join(data, "opencode-workbuddy-auth", "state.json")
+}
+
+// readState is the state file as written, or an empty one when it can't be
+// read or isn't one (a broken file is started over)
+function readState(file) {
+  let s
+  try {
+    s = file ? JSON.parse(readFileSync(file, "utf8")) : null
+  } catch {}
+  if (!s || typeof s !== "object" || Array.isArray(s)) s = {}
+  if (typeof s.salt !== "string" || !/^[0-9a-f]{32}$/.test(s.salt)) s.salt = ""
+  if (!s.sites || typeof s.sites !== "object" || Array.isArray(s.sites)) s.sites = {}
+  return s
+}
+
+const STATE = readState(STATE_FILE)
+
+// keptOf is a site's kept list of kind, as a Set in the order it was kept
+function keptOf(site, kind) {
+  const l = STATE.sites[site]?.[kind]
+  return new Set(Array.isArray(l) ? l.filter((x) => typeof x === "string").slice(-STATE_KEEP) : [])
+}
+
+// keep adds value to a site's kind in set (the run's) and in the file,
+// the oldest going past STATE_KEEP. What another run kept meanwhile stays:
+// the file is read again and the two put together.
+function keep(set, site, kind, value) {
+  set.delete(value)
+  set.add(value)
+  if (set.size > STATE_KEEP) set.delete(set.values().next().value)
+  saveState((s) => {
+    const own = (s.sites[site] ??= {})
+    const l = (Array.isArray(own[kind]) ? own[kind] : []).filter((x) => x !== value)
+    l.push(value)
+    own[kind] = l.slice(-STATE_KEEP)
+  })
+}
+
+// saveState writes the file with change made to what it holds now,
+// through a temp file renamed over it, so a reader never sees half of it
+function saveState(change) {
+  if (!STATE_FILE) return
+  try {
+    const s = readState(STATE_FILE)
+    s.salt ||= SALT
+    change?.(s)
+    mkdirSync(dirname(STATE_FILE), { recursive: true, mode: 0o700 })
+    const tmp = `${STATE_FILE}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    writeFileSync(tmp, JSON.stringify(s), { mode: 0o600 })
+    renameSync(tmp, STATE_FILE)
+  } catch {}
+}
+
+// The models a site said are offline (OFFLINE_TEXT), kept per site in the
+// state file as {id: when it said so}: left out of the site's models for
+// OFFLINE_FOR, though its /v3/config still names them. A week on, a model
+// is listed again, and the next request for it that is refused so takes
+// it out again; one answered before then comes back at once (dropOffline).
+const OFFLINE_FOR = 7 * 24 * 3600 * 1000
+
+// offlineKept is a site's offline models as kept, those still within
+// OFFLINE_FOR, as a Map of id → when
+function offlineKept(site, now = Date.now()) {
+  const o = STATE.sites[site]?.offline
+  const out = new Map()
+  if (!o || typeof o !== "object" || Array.isArray(o)) return out
+  for (const [id, at] of Object.entries(o)) {
+    if (typeof at === "number" && now - at < OFFLINE_FOR) out.set(id, at)
+  }
+  return out
+}
+
+// isOffline says id is one of map's (offlineKept) within OFFLINE_FOR
+function isOffline(map, id, now = Date.now()) {
+  const at = map.get(id)
+  return at !== undefined && now - at < OFFLINE_FOR
+}
+
+// keepOffline marks id offline in map (the run's) and in the file, which
+// keeps those other runs marked meanwhile, without the ones past
+// OFFLINE_FOR, and STATE_KEEP at most
+function keepOffline(map, site, id, at = Date.now()) {
+  map.delete(id)
+  map.set(id, at)
+  if (map.size > STATE_KEEP) map.delete(map.keys().next().value)
+  saveState((s) => {
+    const own = (s.sites[site] ??= {})
+    const was = own.offline && typeof own.offline === "object" && !Array.isArray(own.offline) ? own.offline : {}
+    const l = Object.entries(was).filter(([k, t]) => k !== id && typeof t === "number" && at - t < OFFLINE_FOR)
+    l.push([id, at])
+    own.offline = Object.fromEntries(l.slice(-STATE_KEEP))
+  })
+}
+
+// dropOffline takes id off map and the file: the site answered a request
+// for it
+function dropOffline(map, site, id) {
+  if (!map.delete(id)) return
+  saveState((s) => {
+    const o = s.sites[site]?.offline
+    if (o && typeof o === "object" && !Array.isArray(o)) delete o[id]
+  })
+}
+
+// digestOf is a system prompt as the state file keeps it
+function digestOf(text) {
+  return text ? createHash("sha256").update(text).digest("hex") : ""
+}
+
 // SALT is what the ids are derived with, so an id says nothing of the words
-// it was made from. New in each process, as WorkBuddy's own ids are one
-// conversation's own within a run.
-const SALT = randomBytes(16).toString("hex")
+// it was made from. It is the machine's own, kept in STATE_FILE: a new one
+// each run gave a conversation another X-Conversation-ID after every
+// restart (plugins#2102), where WorkBuddy's own client goes on with a
+// conversation under the id it began with. With no file to keep it in, it
+// is the run's.
+const SALT = STATE.salt || randomBytes(16).toString("hex")
+if (!STATE.salt) saveState()
 
 // idFor is the 32 hex digits WorkBuddy's own ids are made of, made of a
 // name of the thing the id is for (a turn, a conversation) and what names it.
@@ -2377,8 +2563,8 @@ async function sendReports(site, a, bodies) {
           Accept: "application/json, text/plain, */*", "Content-Type": "application/json", "User-Agent": cliAgent(site),
           "X-Request-ID": hex(), "X-Product": "SaaS", Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "",
           "X-Domain": domainOf(site, a), "X-Requested-With": "XMLHttpRequest",
-          ...(deviceToken() ? { "X-Device-Token": deviceToken() } : {}),
-          ...clientIdentityHeaders(), ...deviceHeaders(), ...enterpriseHeaders(a),
+          ...(deviceToken() ? { "X-Device-Token": deviceToken() } : {}), ...clientIdentityHeaders(site), ...deviceHeaders(),
+          ...enterpriseHeaders(a),
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(15000),
@@ -2707,6 +2893,230 @@ function unsaid(res) {
         const out = held.map((e) => e + "\n\n").join("") + tidy(rest)
         held = []
         if (out) ctl.enqueue(enc.encode(out))
+      },
+    }),
+  )
+  return new Response(body, { status: res.status, statusText: res.statusText, headers })
+}
+
+// ---- DeepSeek's closing tags left of a tool call (plugins#2381) -------------
+//
+// WorkBuddy's DeepSeek-family models (deepseek-v4.1-flash, -sg, v4-pro) may
+// write a tool call in DeepSeek's own text markup when the call they meant
+// is lost upstream:
+//
+//   <｜｜DSML｜｜ calls>
+//   <｜｜DSML｜｜ invoke name="exec_command">
+//   …
+//   </｜｜DSML｜｜ invoke>
+//   </｜｜DSML｜｜ calls>
+//
+// (U+FF5C FULLWIDTH VERTICAL LINE, two of them around DSML or one). Its
+// opening and the invoke may be lost too: measured 2026-12-12 on
+// www.workbuddy.ai's deepseek-v4.1-flash-sg (Barrierml, plugins#2381), the
+// reply's whole content was the last two closing lines, finish_reason
+// "stop", no tool_calls. Relayed as text, the agent took them for the
+// answer and the turn ended with the call never run, under a 200 magpie had
+// nothing to fail over on.
+//
+// So, for a chat that offered tools, a line that is nothing but such closing
+// tags is dropped (a tag split across deltas is held until its line is
+// whole), and a reply left with nothing visible and no tool call ends as the
+// contract's cut-short error (CUT_SHORT, as packages/trae and packages/qoder
+// say it): magpie reads those words as "cut" (cutWords), asks again or the
+// group's next member, and rests nobody. Prose that quotes a tag on a line
+// of its own words goes byte for byte; a chat that offered no tools isn't
+// waiting on a call, and goes as it came.
+const DSML_CLOSE = String.raw`<\s*\/\s*[|｜][\s|｜]*DSML[\s|｜]*[A-Za-z_]+\s*>`
+const DSML_RESIDUE_LINE = new RegExp(String.raw`^\s*(?:` + DSML_CLOSE + String.raw`\s*)+$`)
+// a line that may still become one: closing tags so far, then the start of
+// another, or only white space
+const DSML_CLOSE_START = String.raw`<(?:\s*(?:\/(?:\s*(?:[|｜](?:[\s|｜]*(?:D(?:S(?:M(?:L(?:[\s|｜]*(?:[A-Za-z_]+(?:\s*>?)?)?)?)?)?)?)?)?)?)?)?)?`
+const DSML_RESIDUE_SO_FAR = new RegExp(String.raw`^\s*(?:` + DSML_CLOSE + String.raw`\s*)*(?:` + DSML_CLOSE_START + ")?$")
+const CUT_SHORT = "the model's tool call, written as text, was cut short; it is not sent on as the answer"
+const DSML_CUT = `${CUT_SHORT} (all that was left of it was DeepSeek's closing tool-call tags, plugins#2381)`
+
+// dsmlText is what reads a reply's text for the residue: push(text) gives
+// what goes out now, end() what is left once the reply is whole
+function dsmlText() {
+  let cur = "" // the line so far, held while it may be residue
+  let passing = false // the line is known not to be: the rest goes out
+  let pre = "" // white space before anything visible, held
+  const st = { visible: false, dropped: 0 }
+  const take = (text, end) => {
+    let out = ""
+    for (const piece of text.split(/(\n)/)) {
+      if (!piece) continue
+      if (piece === "\n") {
+        if (passing) out += "\n"
+        else if (DSML_RESIDUE_LINE.test(cur)) st.dropped++
+        else out += cur + "\n"
+        cur = ""
+        passing = false
+        continue
+      }
+      if (passing) {
+        out += piece
+        continue
+      }
+      cur += piece
+      if (!DSML_RESIDUE_SO_FAR.test(cur)) {
+        out += cur
+        cur = ""
+        passing = true
+      }
+    }
+    if (end && !passing && cur) {
+      if (DSML_RESIDUE_LINE.test(cur)) st.dropped++
+      else out += cur
+      cur = ""
+    }
+    if (st.visible) return out
+    pre += out
+    if (!/\S/.test(pre)) return ""
+    st.visible = true
+    out = pre
+    pre = ""
+    return out
+  }
+  return {
+    st,
+    push: (text) => take(text, false),
+    end: () => take("", true),
+    // the white space held, for a reply that isn't an error after all
+    rest() {
+      const r = pre
+      pre = ""
+      return r
+    },
+  }
+}
+
+// offersTools tells whether a chat offered the model tools to call.
+function offersTools(chat) {
+  return (Array.isArray(chat?.tools) && chat.tools.length > 0) || (Array.isArray(chat?.functions) && chat.functions.length > 0)
+}
+
+const hasCall = (o) => (Array.isArray(o?.tool_calls) ? o.tool_calls.length > 0 : !!o?.tool_calls) || (o?.function_call != null && o.function_call !== "" && !(typeof o.function_call === "object" && !Object.keys(o.function_call).length))
+
+function dsmlCutError(site) {
+  return { message: `${site.name}: ${DSML_CUT}`, type: "api_error", code: null, status: 502 }
+}
+
+// undsml is res, a chat's reply, without DeepSeek's closing tags left on
+// lines of their own, and a reply that was only those as the cut-short
+// error (see above). A stream is read event by event; a JSON answer whole.
+async function undsml(res, site) {
+  const type = res.headers.get("content-type") ?? ""
+  if (!res.body || res.status >= 400) return res
+  const headers = new Headers(res.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  if (!/event-stream/i.test(type)) {
+    if (!/json/i.test(type)) return res
+    const text = await res.text()
+    const again = (t, status = res.status) => new Response(t, { status, statusText: status === res.status ? res.statusText : "Bad Gateway", headers })
+    let v
+    try {
+      v = JSON.parse(text)
+    } catch {
+      return again(text)
+    }
+    const choices = Array.isArray(v?.choices) ? v.choices : []
+    const msg = choices.length === 1 ? choices[0]?.message : null
+    if (typeof msg?.content !== "string" || !/DSML/.test(msg.content)) return again(text)
+    const t = dsmlText()
+    const said = t.push(msg.content) + t.end()
+    if (!t.st.dropped) return again(text)
+    if (!t.st.visible && !hasCall(msg) && choices[0].finish_reason !== "content_filter") {
+      headers.set("content-type", "application/json")
+      return again(JSON.stringify({ error: dsmlCutError(site) }), 502)
+    }
+    msg.content = t.st.visible ? said : t.rest()
+    return again(JSON.stringify(v))
+  }
+  const dec = new TextDecoder()
+  const enc = new TextEncoder()
+  const t = dsmlText()
+  let rest = ""
+  let called = false
+  let ended = false // the reply was judged whole
+  let cut = false // and was only residue: the error went in its place
+  const chunkOf = (ev) => {
+    const m = /^data:\s?(.*)$/m.exec(ev)
+    if (!m || m[1] === "[DONE]") return null
+    try {
+      const v = JSON.parse(m[1])
+      return v && typeof v === "object" ? v : null
+    } catch {
+      return null
+    }
+  }
+  const cutFrame = () => `data: ${JSON.stringify({ error: dsmlCutError(site) })}`
+  // judge is the reply judged whole: true when it was only residue
+  const judge = (finish) => {
+    ended = true
+    return !t.st.visible && t.st.dropped > 0 && !called && finish !== "content_filter"
+  }
+  const event = (ev) => {
+    if (cut) return /^data:\s?\[DONE\]/m.test(ev) ? [ev] : []
+    if (/^data:\s?\[DONE\]/m.test(ev)) {
+      if (ended) return [ev]
+      if (judge(null)) {
+        cut = true
+        return [cutFrame(), ev]
+      }
+      const left = t.end() + t.rest()
+      if (!left) return [ev]
+      return [`data: ${JSON.stringify({ object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: left }, finish_reason: null }] })}`, ev]
+    }
+    const v = chunkOf(ev)
+    if (!v || !Array.isArray(v.choices) || v.choices.length !== 1 || ended) return [ev]
+    const c = v.choices[0]
+    const d = c?.delta
+    if (hasCall(d)) called = true
+    const finish = c?.finish_reason
+    const named = finish != null && finish !== ""
+    const had = typeof d?.content === "string" && d.content !== ""
+    let said = had ? t.push(d.content) : ""
+    if (named) {
+      said += t.end()
+      if (judge(finish)) {
+        cut = true
+        return [cutFrame()]
+      }
+      said += t.rest()
+    }
+    if (!had && !said) return [ev]
+    d.content = said
+    if (!said) {
+      // nothing of its own left: the chunk goes only if it carries more
+      const others = Object.keys(d).filter((k) => k !== "role" && k !== "content" && filled(d[k]))
+      if (!others.length && !named && !filled(v.usage) && !filled(c.logprobs)) return []
+    }
+    return [`data: ${JSON.stringify(v)}`]
+  }
+  const body = res.body.pipeThrough(
+    new TransformStream({
+      transform(chunk, ctl) {
+        rest = (rest + dec.decode(chunk, { stream: true })).replace(/\r\n/g, "\n")
+        const evs = rest.split("\n\n")
+        rest = evs.pop()
+        const out = evs.flatMap(event)
+        if (out.length) ctl.enqueue(enc.encode(out.map((e) => e + "\n\n").join("")))
+      },
+      flush(ctl) {
+        rest += dec.decode()
+        const out = rest.trim() ? event(rest) : []
+        // a stream that ended without [DONE] or a finish is judged here
+        if (!ended && !cut) {
+          if (judge(null)) out.push(cutFrame())
+          else {
+            const left = t.end() + t.rest()
+            if (left) out.push(`data: ${JSON.stringify({ object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: left }, finish_reason: null }] })}`)
+          }
+        }
+        if (out.length) ctl.enqueue(enc.encode(out.map((e) => e + "\n\n").join("")))
       },
     }),
   )
@@ -3267,6 +3677,22 @@ function success(site, a, name) {
   }
 }
 
+// sameAccount tells magpie whether two sign-ins (as plugin-auth.json keeps
+// them) are one WorkBuddy account: its uid, and its enterprise, since a
+// person's personal and team accounts share the uid. true is one account
+// whatever each is named by, false two; undefined leaves it to magpie's
+// own rules: a desktop or key account (not an account's own sign-in), a
+// sign-in without a uid, or one saved before team accounts were told
+// apart (no enterpriseId either way can't say which it was).
+function sameAccount(a, b) {
+  const own = (x) => x && typeof x === "object" && x.source !== "desktop" && x.source !== "key" && typeof x.uid === "string" && x.uid && !x.uid.startsWith("anonymous_")
+  if (!own(a) || !own(b)) return undefined
+  if (a.uid !== b.uid) return false
+  const ent = (x) => (typeof x.enterpriseId === "string" ? x.enterpriseId.trim() : "")
+  if (ent(a) === ent(b)) return true
+  return ent(a) && ent(b) ? false : undefined
+}
+
 // desktopFile is where WorkBuddy's desktop app keeps its sign-in.
 function desktopFile(site) {
   const home = homedir()
@@ -3423,7 +3849,7 @@ function signInsIn(text) {
 function otherSite(site, a) {
   const d = str(a.domain).toLowerCase()
   if (!d) return ""
-  const cn = /(^|\.)(codebuddy\.cn|workbuddy\.cn|tencent\.com|qq\.com)$/.test(d)
+  const cn = /(^|\.)(codebuddy\.cn|tencent\.com|qq\.com)$/.test(d)
   const ai = /(^|\.)workbuddy\.ai$/.test(d)
   if (site.ai && cn) return SITES.workbuddy.name
   if (!site.ai && ai) return SITES["workbuddy-ai"].name
@@ -3437,13 +3863,6 @@ function otherSite(site, a) {
 // list has it signed in to.
 async function importSignIns(site, texts) {
   const results = []
-  // Every sign-in this file brings is known before the first of them is renewed:
-  // whether a renewal may write the site's own key depends on it.
-  for (const text of texts) {
-    for (const got of signInsIn(text)) {
-      if (got?.a?.uid) noteIdentity(site, got.a.uid)
-    }
-  }
   for (const text of texts) {
     for (const got of signInsIn(text)) {
       if (got.error) { results.push({ type: "failed", error: got.error }); continue }
@@ -3520,20 +3939,14 @@ const STATUS_TEXT = {
 }
 const statusText = (n) => STATUS_TEXT[n] || `HTTP ${n}`
 
-// meterAsked is the billing API's reply to path, asked with a's sign-in. The
-// billing endpoints take the app's device and client identity too: the
-// check-in reads its own answer as the app does (account.js'
-// getCheckinRequestHeaders adds X-Device-Token there, whose absence is what a
-// claim refused 401 while the credits still read may be), and the client
-// identity is the app's on every request it makes.
+// meterAsked is the billing API's reply to path, asked with a's sign-in.
 function meterAsked(site, a, path, body = {}, signal = AbortSignal.timeout(20000)) {
-  const token = deviceToken()
   return fetch(endpointOf(site, a) + path, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json", "User-Agent": "WorkBuddy/" + site.app,
       Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "", "X-Domain": domainOf(site, a), "X-Product": "SaaS",
-      "X-IDE-Type": "WorkBuddy", ...(token ? { "X-Device-Token": token } : {}),
-      ...clientIdentityHeaders(), ...deviceHeaders(), ...enterpriseHeaders(a) },
+      "X-IDE-Type": "WorkBuddy", ...(deviceToken() ? { "X-Device-Token": deviceToken() } : {}),
+      ...clientIdentityHeaders(site), ...deviceHeaders(), ...enterpriseHeaders(a) },
     body: JSON.stringify(body),
     signal,
   })
@@ -3563,21 +3976,48 @@ async function unanswered(site, a, body, err, signal) {
   if (signal?.aborted || err?.name === "AbortError" || err?.name === "TimeoutError") throw err
   const size = byteLength(body)
   if (size <= EDGE_READS) throw err
-  // the billing API isn't asked with a key: what it answers one is unknown
-  if (a.source === "key") throw err
-  let status = 0
-  let challenge = ""
+  const asked = await meterRefusal(site, a)
+  if (!asked) throw err
+  const mb = (size / (1024 * 1024)).toFixed(1)
+  return edgeRefused(site, a, `It closes the connection on a refused request over 2 MiB (this one was ${mb} MiB) instead of answering, which is why it read as ECONNRESET.`, asked.challenge)
+}
+
+// emptyRefusal is what a chat WorkBuddy's front door answered 550 with an
+// empty body comes to. It answers a sign-in it has refused that way too,
+// not only with 401 or a reset (plugins#2156, 2026-12-08: an account
+// whose refresh token was revoked at 19:36 got 550 on a 3.4 MiB chat at
+// 21:58, the next account's 401 on the same chat; another got 550 on a
+// ~500K-token chat, and 401 on its next, small, request), which read as
+// "a firewall in front of the API". It is asked about at the billing
+// API, as unanswered asks: a 401 there is the chat's answer, taken as a
+// 401 (renewed, else the account marked); anything else leaves res as
+// it was. The chat isn't sent again here.
+async function emptyRefusal(site, a, res, signal) {
+  if (res.status !== 550 || signal?.aborted) return res
+  const asked = await meterRefusal(site, a)
+  if (!asked) return res
+  await res.body?.cancel().catch(() => {})
+  return edgeRefused(site, a, "It answered 550 with an empty reply instead of 401.", asked.challenge)
+}
+
+// meterRefusal is the billing API's 401 to a's sign-in, { challenge }
+// (its WWW-Authenticate), or null when it answered otherwise or not at
+// all. The billing API isn't asked with a key: what it answers one is
+// unknown.
+async function meterRefusal(site, a) {
+  if (a.source === "key") return null
   try {
     const res = await meterAsked(site, a, "/billing/meter/get-user-resource-summary", {}, AbortSignal.timeout(20000))
-    status = res.status
-    challenge = res.headers.get("www-authenticate") ?? ""
-    await res.body?.cancel()
+    await res.body?.cancel().catch(() => {})
+    return res.status === 401 ? { challenge: res.headers.get("www-authenticate") ?? "" } : null
   } catch {
-    throw err
+    return null
   }
-  if (status !== 401) throw err
-  const mb = (size / (1024 * 1024)).toFixed(1)
-  const note = `It closes the connection on a refused request over 2 MiB (this one was ${mb} MiB) instead of answering, which is why it read as ECONNRESET.`
+}
+
+// edgeRefused is the 401 a chat the front door didn't answer with one
+// stands for, note saying how it answered instead.
+function edgeRefused(site, a, note, challenge) {
   const message =
     `${site.name} refused this account's sign-in (401). ${note} ` +
     (a.source === "desktop" ? `Sign in to ${site.name} desktop again.` : `Sign in to ${site.name} again in magpie.`)
@@ -3663,14 +4103,18 @@ async function reissued(site, client, getAuth, a, began) {
   if (saved) return { a: saved }
   if (!refreshable(a)) return { why: a.refresh ? "its refresh token has ended" : "there is no refresh token to renew it with", kind: "nothing to renew with" }
   try {
-    const next = await renew(site, a, (n) => saveRenewed(site, client, n, a.refresh, a))
+    const next = await renew(site, a, (n) => saveRenewed(site, client, n, a.refresh), client)
     return next.access !== a.access ? { a: next } : { why: "renewing it gave the same token", kind: "unknown" }
   } catch (e) {
     if (refreshRefused(e)) {
-      // spent by someone else, who saved what it gave, or is saving it
-      const saved = await newer(true)
+      // spent by someone else, who saved what it gave, or is saving it;
+      // one refused before has been waited for already
+      const saved = await newer(!e.known)
       if (saved) return { a: saved }
-      return { why: `it refused the refresh token too (${e.said ?? e.message})`, kind: "refresh refused" }
+      const why = `it refused the refresh token too (${e.said ?? e.message})`
+      const k = refusedKey(site, a.refresh)
+      if (refusedRefresh.has(k)) refusedRefresh.set(k, { ...refusedRefresh.get(k), access: a.access, why })
+      return { why, kind: "refresh refused" }
     }
     return { why: `renewing it failed: ${e?.said ?? e?.message ?? e}`, kind: "unknown" }
   }
@@ -3744,13 +4188,38 @@ async function meter(site, a, path, body = {}) {
   if (!res.ok) said.invalidToken = invalidToken(res)
   const err = (message) => Object.assign(new Error(message), said)
   if (!res.ok) {
-    if (code) throw err(env.msg || `error ${code}`)
+    // what the reply says when it has no msg: another message field of its
+    // JSON, else the first ~200 characters of a body that isn't JSON (an
+    // HTML page's tags dropped, whitespace collapsed), so a failed check-in's
+    // card and magpie's log say more than the status (plugins#2342). An
+    // empty body, or JSON with no message field, reads as before. A
+    // token-like run in the reply is masked.
+    const field = (v) => (typeof v === "string" && v.trim() ? v : "")
+    let more = field(env.message) || field(env.error?.message) || (parsed ? "" : raw.trim().slice(0, 16384))
+    more = (/^\s*</.test(more) ? more.replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]*>/g, " ") : more)
+      .replace(/\s+/g, " ")
+      .trim()
+    if (more) {
+      if (a?.access && String(a.access).length >= 8) more = more.split(String(a.access)).join("…")
+      more = more
+        .replace(/\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]*/g, "…")
+        .replace(/\b(bearer)\s+[^\s"',;]+/gi, "$1 …")
+      if (more.length > 200) more = more.slice(0, 200).trimEnd() + "…"
+    }
+    if (code) throw err(env.msg || (more ? `error ${code}: ${more}` : `error ${code}`))
     if (env.msg) throw err(env.msg)
-    throw err(statusText(res.status))
+    throw err(more || statusText(res.status))
   }
   if (code) throw err(env.msg || `error ${code}`)
   return env.data ?? null
 }
+
+// vendorSaid is whether e is WorkBuddy's own answer: meter's errors carry
+// the reply's HTTP status, a number. A fetch that got no answer has none,
+// though it has a code: Bun's network errors a string ("ENOTFOUND",
+// "ECONNRESET"), AbortSignal.timeout's TimeoutError the number 23, so the
+// code says nothing of who answered (plugins#2134).
+const vendorSaid = (e) => typeof e?.status === "number"
 
 // checkinOf claims the account's daily credits. China has the /v2 meter;
 // after the activity status names an active, unchecked day. Transient
@@ -3765,7 +4234,7 @@ async function checkinOf(site, a, { waits = [0, 0] } = {}) {
     if (e?.code === 1001) return { outcome: "done" }
     // a reply WorkBuddy sent is the day's failed answer; only a request
     // that got no answer leaves as a throw, for magpie's offline backoff
-    if (e?.status !== undefined || e?.code !== undefined) return { outcome: "failed", message: e.message }
+    if (vendorSaid(e)) return { outcome: "failed", message: e.message }
     throw e
   }
   if (!status?.active) return { outcome: "inactive" }
@@ -3811,7 +4280,7 @@ async function checkinOf(site, a, { waits = [0, 0] } = {}) {
         }
         // a reply WorkBuddy sent is the day's failed answer; only a request
         // that got no answer leaves as a throw, for magpie's offline backoff
-        if (e?.status !== undefined || e?.code !== undefined) return { outcome: "failed", message: e.message }
+        if (vendorSaid(e)) return { outcome: "failed", message: e.message }
         throw e
       }
     }
@@ -4088,7 +4557,7 @@ function windowModel(model, win) {
 // The window is a chain: it begins at the first request answered after the
 // previous one ended, so where this window began depends on every window
 // before it. A window ends at a refusal's reset when the ledger holds one,
-// and otherwise a day after it began. readLedgerTail (which see) stops on
+// and otherwise a day after it began. ledgerBack (which see) stops on
 // both, so that these rows read the same as the whole ledger.
 function freeWindowOf(rows, account, now = Date.now(), win = FREE_WINDOW_AI) {
   const mine = (Array.isArray(rows) ? rows : []).filter(
@@ -4121,6 +4590,7 @@ function freeWindowOf(rows, account, now = Date.now(), win = FREE_WINDOW_AI) {
   edges.sort((a, b) => a - b)
 
   const answered = mine.filter((r) => Number(r.status) === 200 && at(r) > 0).sort((a, b) => at(a) - at(b))
+  if (!answered.length) return null
 
   const head = (from) => {
     let start = null
@@ -4145,7 +4615,7 @@ function freeWindowOf(rows, account, now = Date.now(), win = FREE_WINDOW_AI) {
     return start === null ? null : { start, used }
   }
 
-  // The rows may begin before the window now: readLedgerTail goes a day past
+  // The rows may begin before the window now: ledgerBack goes a day past
   // the edge it stops at, so the run of rows that opens a window can start a
   // day after the first row kept. That window opens at a row with no answered
   // row of this account's within a day before it — where the chain is read
@@ -4162,14 +4632,7 @@ function freeWindowOf(rows, account, now = Date.now(), win = FREE_WINDOW_AI) {
   }
   const start = w?.start
   const used = w?.used
-  if (!(start > 0)) {
-    // No answered row opens a window here. A refusal still names the window it
-    // ended, and that is the case this card exists for: the account is spending
-    // the window from somewhere else, so every local row is a 429. Without a row
-    // of its own the card used to vanish, leaving routing nothing to rest.
-    const edge = edges.filter((t) => t > now).pop()
-    return edge ? windowCard(win, 0, edge, true) : null
-  }
+  if (!(start > 0)) return null
 
   const end = start + FREE_WINDOW_SPAN
   if (now >= end) return null // lapsed: nothing is exhausted, a new window opens on the next request
@@ -4261,9 +4724,10 @@ function tokensShort(n) {
   return String(Math.round(n))
 }
 
-// ledgerParsed is the rows read last and what they were read for: the file's
-// fingerprint, the account and the instant. A file that has not changed hands
-// back the rows already parsed rather than reading and decoding them again.
+// ledgerHeld is what the ledger has been read for, per file, build and
+// model: every account's rows at once, and how far into the file they go.
+// The ledger is only ever appended to, so a file that has grown is read on
+// from where the last read stopped, and only the new lines are decoded.
 //
 // Reading the ledger whole was 48 ms on 2026-10-21 (10.3 MiB, 17925 lines:
 // 6.4 ms to read, 32.8 ms to JSON.parse, 8 ms to find the window), spent
@@ -4272,13 +4736,26 @@ function tokensShort(n) {
 // beside the credits, whose reading is a network call and so blocks nothing.
 // A heavy ledger runs to hundreds of MiB, so the read starts at the end.
 //
-// The key carries the account because the rows are this account's: one
-// account's read must not answer for another's. A read for an earlier instant
-// keeps all the rows a read for a later one would — the bounds are only
-// further back, and an edge is the same time in either — so the rows held
-// over answer for the later one too: freeWindowOf is what decides with its
-// own now.
-let ledgerParsed = null
+// Through 0.2.56 the rows held were one account's, read from the file's end
+// for that account alone, and any call appended to the ledger dropped them.
+// A server with ten-odd accounts at ~9 requests a second (plugins#2114, a
+// 990 MB ledger) read the whole file once per account per usage poll, on
+// the host's one thread, holding every decoded line: magpie-bun went to
+// 2.5 GB and the machine swapped until it froze. Now one read takes every
+// account's rows, each kept as the few fields the window is counted from,
+// a call appended costs the bytes it added, and a long read gives the
+// thread back every few MiB.
+//
+// A read for an earlier instant keeps all the rows a read for a later one
+// would — the bounds are only further back, and an edge is the same time in
+// either — so the rows held over answer for the later one too: freeWindowOf
+// is what decides with its own now.
+const ledgerHeld = new Map()
+// ledgerReading is the reads under way, so that the usage polls of several
+// accounts at once read the ledger once
+const ledgerReading = new Map()
+// ledgerReads counts the reads that start over, for a test
+const ledgerReads = { count: 0, appended: 0 }
 
 // routingParsed is the WorkBuddy refusals read from a routing file, keyed by
 // that file, provider and model. The
@@ -4286,11 +4763,6 @@ let ledgerParsed = null
 // be read — least of all the gzip days — merely because usage did.
 const routingParsed = new Map()
 const routingReads = { count: 0 }
-
-// ledgerBad is the number of whole lines the ledger last had that could
-// not be decoded, and the file it was read from, so that a ledger read
-// once and read again is complained about once, not on every panel open.
-let ledgerBad = { key: "", count: 0 }
 
 // freeWindowLedger is the ledgers looked for, in magpie's own folder order
 // (appdir.Config()): the plugin host runs in that folder — the portable
@@ -4550,40 +5022,24 @@ async function freeWindowRows(account, now = Date.now(), cwd = process.cwd(), en
   }
   if (!found) return null
   const { path, st } = found
-  // size and mtime both move when a call is appended, which is the only
-  // way this ledger is written; one rewritten in place (a rotation or a
-  // compaction) moves mtime even when its size lands the same.
-  const file = path + "|" + st.mtimeMs + ":" + st.size
-  // the key carries the account, the build and the model: one account's
-  // rows are its own, the two builds' chains over one ledger must not
-  // answer for each other (the same phone number can be signed in to both),
-  // and two windows of one build count different models
-  const key = file + "|" + win.provider + "|" + win.model + "|" + account
-  let got
-  if (ledgerParsed?.key === key) {
-    got = ledgerParsed
-  } else {
-    try {
-      got = readLedgerTail(path, st, now, undefined, account, win)
-    } catch {
-      return null
-    }
-    if (got.bad && ledgerBad.key !== file) {
-      ledgerBad = { key: file, count: got.bad }
-      console.error(
-        `workbuddy: ${got.bad} whole line${got.bad === 1 ? "" : "s"} of ${path} could not be decoded ` +
-          `(not the last line, so not a write in progress); the free-token window may read short`,
-      )
-    }
-    ledgerParsed = { key, rows: got.rows }
+  let held
+  try {
+    held = await freeWindowIndex(path, st, now, win)
+  } catch {
+    return null
   }
+  const own = held.rows.get(ledgerKey(win, account)) ?? []
   const routes = freeWindowRouting(dirname(path), now)
   const current = new Set(routes)
   for (const [key, held] of routingParsed) if (!current.has(held.path)) routingParsed.delete(key)
   const refused = []
   for (const route of routes) refused.push(...(await routingRefusalRows(route, route.endsWith(".gz"), now, account, win)))
-  const rows = [...got.rows, ...refused].sort((a, b) => Date.parse(a.t) - Date.parse(b.t))
-  return rows
+  // each row's time read once, not at every comparison: an account a server
+  // spends on all day has tens of thousands of rows
+  return [...own, ...refused]
+    .map((r) => [Date.parse(r.t), r])
+    .sort((a, b) => a[0] - b[0])
+    .map(([, r]) => r)
 }
 
 // LEDGER_T is where a row's time sits: "t" is among the first keys
@@ -4643,9 +5099,90 @@ function ofAccount(row, account, win = FREE_WINDOW_AI) {
   )
 }
 
-// readLedgerTail decodes the ledger from its end backwards, and stops where
-// the chain of account's own rows can still be read from. chunks is a test's
-// way of counting reads; nothing else passes it.
+// readLedgerTail is ledgerBack (which see) for one account and window,
+// read through at once: a test's way in.
+function readLedgerTail(path, st, now, chunks, account, win = FREE_WINDOW_AI) {
+  return drained(ledgerBack(path, st, now, [win], account, chunks), (got) => ({ rows: got.rows.get(ledgerKey(win, account)) ?? [], bad: got.bad }))
+}
+
+// drained runs a reader to its end at once, for a test
+function drained(reader, then) {
+  for (;;) {
+    const step = reader.next()
+    if (step.done) return then(step.value)
+  }
+}
+
+// LEDGER_TRACKS are the windows the ledger is read for, all in one read
+const LEDGER_TRACKS = [FREE_WINDOW_AI, ...CN_WINDOWS]
+
+function trackOf(win) {
+  return `${win.provider}|${win.model}`
+}
+
+function ledgerKey(win, account) {
+  return `${trackOf(win)}\n${account}`
+}
+
+// ledgerLine is the account a line can be a row of one of tracks for, read
+// without decoding it: its account, when it names a track's provider and
+// model. Go writes neither with an escape in it. null for any other line.
+function ledgerLine(line, tracks) {
+  const account = rowAccount(line)
+  if (account === null) return null
+  for (const win of tracks) {
+    if (!line.includes(win.provider)) continue
+    if (line.includes(win.model) || win.aliases.some((alias) => line.includes(alias))) return account
+  }
+  return null
+}
+
+// ledgerRow is the few fields of a row the window is counted from: the
+// three counts summed into in, and a refusal's words, which name its reset.
+// A decoded line holds every field of the call — its price, conversation,
+// client and error text — and a server's ledger holds millions of them.
+const ledgerModels = new Map()
+function ledgerRow(row, win, account) {
+  let model = ledgerModels.get(row.model)
+  if (model === undefined) {
+    model = row.model
+    if (ledgerModels.size < 64) ledgerModels.set(model, model)
+  }
+  const kept = {
+    provider: win.provider,
+    providerAccount: account,
+    model,
+    t: row.t,
+    status: row.status,
+    in: (row.in ?? 0) + (row.cache_read ?? 0) + (row.out ?? 0),
+  }
+  if (Number(row.status) === 429) {
+    if (row.err) kept.err = row.err
+    if (row.restUntil !== undefined) kept.restUntil = row.restUntil
+  }
+  return kept
+}
+
+// ledgerOf decodes line as a row of one of tracks for account, or answers
+// null for a line of no window's; undefined is a line that would not decode.
+function ledgerOf(line, account, tracks) {
+  let row
+  try {
+    row = JSON.parse(line)
+  } catch {
+    return undefined
+  }
+  for (const win of tracks) if (ofAccount(row, account, win)) return { win, row: ledgerRow(row, win, account) }
+  return null
+}
+
+// ledgerBack decodes the ledger from its end backwards, every account's rows
+// of each of tracks at once (or only's alone), and stops where each chain can
+// still be read from. chunks is a test's way of counting reads; nothing else
+// passes it. It yields after every chunk, so that a read of a large ledger
+// can give the thread back (freeWindowIndex), and returns the rows of each
+// track and account oldest first, the lines that would not decode, and the
+// offset the file is read on from when it grows.
 //
 // Why it cannot stop at 48h: the window is a chain — each one starts at the
 // first request answered after the previous one ended — so where the window
@@ -4666,105 +5203,301 @@ function ofAccount(row, account, win = FREE_WINDOW_AI) {
 // Each edge is passed by a day (FREE_WINDOW_LEAD), the window opening at the
 // request after it, minutes to hours into the day.
 //
-// Two bounds keep that from being a whole file on every poll, and neither
-// depends on how busy the account is:
+// Two bounds keep that from being a whole file, and neither depends on how
+// busy an account is:
 //
-//   - the ledger is appended in time order, so a line whose time is under the
-//     edge — of whatever provider, of whatever account — ends the read;
-//   - a read that is past now - 24h with no answered free-model row of this
-//     account has nothing to report: the window has lapsed, and freeWindowOf
-//     says null. It stops there rather than going on to the edges.
+//   - the ledger is appended in time order, so a line whose time is under an
+//     account's edge — of whatever provider, of whatever account — ends that
+//     account's read;
+//   - a read that is past now - 24h with no answered free-model row of an
+//     account has nothing to report for it: the window has lapsed, and
+//     freeWindowOf says null. Its read stops there rather than going on to
+//     the edges, and an account first met under that line is not read at
+//     all. Should it be used again, the ledger has a day's gap before its
+//     next row, which opens a window of its own.
+//
+// The whole read stops once it is past now - 24h and every account's read
+// has stopped.
 //
 // Every line's time is read from its "t" before the line is decoded, so a
-// line of another provider or account costs one match and no JSON.parse.
+// line of another provider, model or finished account costs a match or two
+// and no JSON.parse.
 //
 // What is not covered: magpie's providerAccount is the account's label, and a
 // label two accounts share gets its slot added to it (pluginLabels,
 // plugin_accounts.go). The label then no longer equals the accountId rows are
 // written under, no row is found for this account at all, and the card
 // reports no free window.
-function readLedgerTail(path, st, now, chunks, account, win = FREE_WINDOW_AI) {
+function* ledgerBack(path, st, now, tracks, only, chunks) {
   const CHUNK = 1 << 16
   const lapsed = now - FREE_WINDOW_SPAN // a read past this holds no window now
   const fd = openSync(path, "r")
   try {
-    // a ledger whose last byte ends a line has no line being written
-    let tornEnd = false
-    if (st.size > 0) {
+    // A ledger whose last byte does not end a line has a call being written
+    // at its end. That line is passed over, and read whole from where it
+    // starts (offset) once it ends.
+    let end = st.size
+    if (end > 0) {
       const one = Buffer.allocUnsafe(1)
-      readSync(fd, one, 0, 1, st.size - 1)
-      tornEnd = one[0] !== 0x0a
+      readSync(fd, one, 0, 1, end - 1)
+      if (one[0] !== 0x0a) end = lineStart(fd, end)
     }
-    const rev = [] // the rows kept, latest first
+    const offset = end
+    const reads = new Map() // each track and account's read
+    const live = new Map() // how many reads of each account are not stopped
+    let active = 0
+    let past = false // past now - 24h
+    let bound = 0 // the highest edge of a read not stopped yet
     let bad = 0
-    let pos = st.size
-    let carry = ""
-    let firstPass = true
-    let stop = false
-    const edge = pinning() // where this account's own rows read so far say the chain is read from
-    let reach = 0 // the row below which nothing is kept: 0 until an edge is found
-    let answered = false // whether an answered free-model row of it is read
+    const open = (win, account) => {
+      const read = { win, account, edge: pinning(), reach: 0, answered: false, done: false, rev: [] }
+      reads.set(ledgerKey(win, account), read)
+      live.set(account, (live.get(account) ?? 0) + 1)
+      active++
+      return read
+    }
+    const stop = (read) => {
+      read.done = true
+      live.set(read.account, live.get(read.account) - 1)
+      active--
+    }
+    if (only !== undefined) for (const win of tracks) open(win, only)
 
-    while (pos > 0 && !stop) {
+    // one line, latest first: false when the whole read is done
+    const take = (line) => {
+      if (!line.trim()) return true
+      const t = rowTime(line)
+      // Under an edge or the bound, by time alone: nothing below it can be
+      // kept, whatever wrote it — but a line a client reported is dated
+      // where the client's call happened, not where the file has got to.
+      if (Number.isFinite(t) && !rowReported(line)) {
+        if (t < bound) {
+          bound = 0
+          for (const read of reads.values()) {
+            if (read.done || !read.reach) continue
+            if (t < read.reach) stop(read)
+            else bound = Math.max(bound, read.reach)
+          }
+        }
+        // A day back: an account with nothing answered and no edge in reach
+        // is spending no window now, and nothing below can open one
+        if (!past && t < lapsed) {
+          past = true
+          for (const read of reads.values()) if (!read.done && !read.reach && !read.answered) stop(read)
+        }
+        if (past && !active) return false
+      }
+      const account = ledgerLine(line, tracks)
+      if (account === null) return true
+      if (only !== undefined && account !== only) return true
+      if (past && !live.get(account)) return true
+      const got = ledgerOf(line, account, tracks)
+      if (got === undefined) {
+        bad++
+        return true
+      }
+      if (got === null) return true
+      let read = reads.get(ledgerKey(got.win, account))
+      if (!read) {
+        if (past) return true
+        read = open(got.win, account)
+      }
+      if (read.done) return true
+      read.rev.push(got.row)
+      if (Number(got.row.status) === 200) read.answered = true
+      if (!read.reach) {
+        read.reach = read.edge(got.row)
+        if (read.reach) bound = Math.max(bound, read.reach)
+      }
+      return true
+    }
+
+    // Lines are cut from bytes, not text, so that a character split across
+    // two chunks is decoded whole.
+    let pos = end
+    let carry = Buffer.alloc(0)
+    let going = true
+    while (pos > 0 && going) {
       const len = Math.min(CHUNK, pos)
       pos -= len
       const buf = Buffer.allocUnsafe(len)
       readSync(fd, buf, 0, len, pos)
       if (chunks) chunks(1)
-      const lines = (buf.toString("utf8") + carry).split("\n")
-      carry = lines.shift() // its first line is begun in an earlier chunk
-      for (let i = lines.length - 1; i >= 0 && !stop; i--) {
-        const line = lines[i]
-        if (!line.trim()) continue
-        const t = rowTime(line)
-        // Under an edge or the bound, by time alone: nothing below it can be
-        // kept, whatever wrote it — but a line a client reported is dated
-        // where the client's call happened, not where the file has got to.
-        const dated = Number.isFinite(t) && !rowReported(line)
-        if (dated && reach && t < reach) {
-          stop = true
-          break
-        }
-        // A day back with nothing of this account's answered and no edge in
-        // reach: no window is being spent now, and nothing below can open one
-        if (dated && !reach && !answered && t < lapsed) {
-          stop = true
-          break
-        }
-        // Another provider's or another account's line: nothing else to see
-        if (!line.includes(account) || rowAccount(line) !== account) continue
-        let row
-        try {
-          row = JSON.parse(line)
-        } catch {
-          // the last line may be a call still being written, and is passed
-          // over; anything before it is a fault worth saying
-          if (!(firstPass && tornEnd && i === lines.length - 1)) bad++
-          continue
-        }
-        if (!ofAccount(row, account, win)) continue
-        rev.push(row)
-        if (Number(row.status) === 200) answered = true
-        if (!reach) reach = edge(row)
+      const data = carry.length ? Buffer.concat([buf, carry]) : buf
+      const first = pos > 0 ? data.indexOf(0x0a) : -1
+      // the first line is begun in an earlier chunk, all but at the file's start
+      if (pos > 0 && first < 0) {
+        carry = data
+        continue
       }
-      firstPass = false
+      carry = pos > 0 ? Buffer.from(data.subarray(0, first)) : Buffer.alloc(0)
+      const lines = data.toString("utf8", first + 1).split("\n")
+      for (let i = lines.length - 1; i >= 0 && going; i--) going = take(lines[i])
+      if (going) yield
     }
-    // the file's first line, with no newline before it: kept only when the
-    // read ran to the file's start
-    if (!stop && pos === 0 && carry.trim() && carry.includes(account) && rowAccount(carry) === account) {
-      const t = rowTime(carry)
-      if (!reach || !Number.isFinite(t) || t >= reach) {
-        try {
-          const row = JSON.parse(carry)
-          if (ofAccount(row, account, win)) rev.push(row)
-        } catch {
-          bad++
-        }
-      }
-    }
-    return { rows: rev.reverse(), bad }
+
+    const rows = new Map()
+    for (const [key, read] of reads) rows.set(key, read.rev.reverse())
+    return { rows, bad, offset }
   } finally {
     closeSync(fd)
+  }
+}
+
+// ledgerOn decodes what was appended to the ledger from offset to size, every
+// account's rows of each of tracks, onto rows. It yields after every chunk,
+// and returns where the next read goes on from: the start of a line still
+// being written.
+function* ledgerOn(path, offset, size, tracks, rows) {
+  const CHUNK = 1 << 20
+  const fd = openSync(path, "r")
+  let bad = 0
+  try {
+    let pos = offset
+    let carry = Buffer.alloc(0)
+    while (pos < size) {
+      const len = Math.min(CHUNK, size - pos)
+      const buf = Buffer.allocUnsafe(len)
+      const n = readSync(fd, buf, 0, len, pos)
+      if (n <= 0) break
+      const from = pos - carry.length // where data starts in the file
+      const data = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n)
+      pos += n
+      const end = data.lastIndexOf(0x0a)
+      if (end < 0) {
+        carry = Buffer.from(data)
+        continue
+      }
+      for (const line of data.toString("utf8", 0, end).split("\n")) {
+        if (!line.trim()) continue
+        const account = ledgerLine(line, tracks)
+        if (account === null) continue
+        const got = ledgerOf(line, account, tracks)
+        if (got === undefined) {
+          bad++
+          continue
+        }
+        if (got === null) continue
+        const key = ledgerKey(got.win, account)
+        let own = rows.get(key)
+        if (!own) rows.set(key, (own = []))
+        own.push(got.row)
+      }
+      carry = Buffer.from(data.subarray(end + 1))
+      offset = from + end + 1
+      yield
+    }
+    return { offset, bad }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+// ledgerPrune drops the rows of a chain under where it is read from (pinned),
+// once it has doubled since the last time: the rows a read from the file's
+// end would keep, so that an index read on for weeks holds days of rows.
+// LEDGER_PRUNE.least is the rows a chain grows by before the first time; a
+// test lowers it.
+const LEDGER_PRUNE = { least: 4096 }
+function ledgerPrune(held) {
+  for (const [key, own] of held.rows) {
+    const was = held.pruned.get(key) ?? 0
+    if (own.length < 2 * was + LEDGER_PRUNE.least) continue
+    const account = key.slice(key.indexOf("\n") + 1)
+    const reach = pinned([...own].reverse(), account)
+    const kept = reach ? own.filter((r) => !(Date.parse(r.t) < reach)) : own
+    held.rows.set(key, kept)
+    held.pruned.set(key, kept.length)
+  }
+}
+
+// freeWindowIndex is the ledger at path read for win's track, as far as the
+// file goes now: read on from where it stopped while the file has only
+// grown, and read again from its end when it was replaced, cut or written
+// over. A read already under way is shared. Its reads give the thread back
+// every few MiB.
+async function freeWindowIndex(path, st, now, win) {
+  const tracks = LEDGER_TRACKS.some((w) => trackOf(w) === trackOf(win)) ? LEDGER_TRACKS : [win]
+  const key = tracks === LEDGER_TRACKS ? path : `${path}|${trackOf(win)}`
+  const going = ledgerReading.get(key)
+  if (going) return going
+  const read = (async () => {
+    const held = ledgerHeld.get(key)
+    const step = async (reader) => {
+      let n = 0
+      for (;;) {
+        const next = reader.next()
+        if (next.done) return next.value
+        if (++n % 64 === 0) await new Promise((resolve) => setImmediate(resolve))
+      }
+    }
+    const said = (bad) => {
+      if (!bad) return
+      console.error(
+        `workbuddy: ${bad} whole line${bad === 1 ? "" : "s"} of ${path} could not be decoded ` +
+          `(not the last line, so not a write in progress); the free-token window may read short`,
+      )
+    }
+    if (held && held.ino === st.ino && st.size >= held.offset && lastByte(path, held.offset) === held.last) {
+      if (st.size === held.offset) return held
+      ledgerReads.appended++
+      const got = await step(ledgerOn(path, held.offset, st.size, held.tracks, held.rows))
+      held.offset = got.offset
+      held.last = lastByte(path, got.offset)
+      said(got.bad)
+      ledgerPrune(held)
+      return held
+    }
+    ledgerReads.count++
+    const got = await step(ledgerBack(path, st, now, tracks, undefined, undefined))
+    said(got.bad)
+    const fresh = { ino: st.ino, offset: got.offset, last: lastByte(path, got.offset), tracks, rows: got.rows, pruned: new Map() }
+    for (const [k, own] of fresh.rows) fresh.pruned.set(k, own.length)
+    ledgerHeld.delete(key)
+    ledgerHeld.set(key, fresh)
+    // a ledger in another folder (a test's, or magpie's after a move) is
+    // let go of once a few more are held
+    while (ledgerHeld.size > 4) ledgerHeld.delete(ledgerHeld.keys().next().value)
+    return fresh
+  })()
+  ledgerReading.set(key, read)
+  try {
+    return await read
+  } finally {
+    ledgerReading.delete(key)
+  }
+}
+
+// lineStart is where the line that ends at end begins: just past the
+// newline before it, or the file's start.
+function lineStart(fd, end) {
+  const CHUNK = 1 << 16
+  let pos = end
+  while (pos > 0) {
+    const len = Math.min(CHUNK, pos)
+    pos -= len
+    const buf = Buffer.allocUnsafe(len)
+    readSync(fd, buf, 0, len, pos)
+    const nl = buf.lastIndexOf(0x0a)
+    if (nl >= 0) return pos + nl + 1
+  }
+  return 0
+}
+
+// lastByte is the byte before offset in the file, which a file that has
+// only grown still has: -1 at the file's start or when it cannot be read.
+function lastByte(path, offset) {
+  if (!(offset > 0)) return -1
+  try {
+    const fd = openSync(path, "r")
+    try {
+      const one = Buffer.allocUnsafe(1)
+      return readSync(fd, one, 0, 1, offset - 1) === 1 ? one[0] : -1
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return -1
   }
 }
 
@@ -4814,10 +5547,10 @@ function pinned(rows, account) {
 }
 
 // pinning is pinned read a row at a time: it is handed the account's own
-// rows latest first, as readLedgerTail reads them, and answers each with what
+// rows latest first, as ledgerBack reads them, and answers each with what
 // pinned would answer for every row handed so far — in constant time.
 //
-// readLedgerTail used to call pinned on its whole chain after each row, and
+// The ledger's reader used to call pinned on its whole chain after each row, and
 // pinned walks the chain, so a chain with no edge in it cost the square of
 // its rows: 10.5 s for 16,000 rows on mote, a minute and more for an account
 // a server spends on all day (a call a minute is 43,000 rows in a month).
@@ -4832,7 +5565,7 @@ function pinned(rows, account) {
 //
 //   - a refusal with a readable reset: the newest such is the first read,
 //     and pinned answers it whatever else the rows hold, once a row that is
-//     not a refusal follows (readLedgerTail asked pinned for those alone);
+//     not a refusal follows (the reader asked pinned for those alone);
 //   - a day's gap between it and the oldest answered row before it, the only
 //     pair of answered rows not already looked at. pinned answers that with
 //     the older row of the pair, this one.
@@ -5423,73 +6156,6 @@ function namesEffort(chat) {
   return chat.reasoning_effort !== undefined || (!!chat.reasoning && typeof chat.reasoning === "object" && chat.reasoning.effort !== undefined)
 }
 
-// The enterprise's own custom-model policy: whether a member may use the
-// enterprise's models at all — the "custom:<name>|<name>" ones this package
-// lists after the plan's. WorkBuddy's CLI asks
-// GET /v2/enterprises/<id>/member-custom-model-policy/user-check with a 1.5s
-// timeout (EnterpriseCustomModelPolicyServiceImpl, 5.11.3) and takes the
-// models out of its list when the answer says no: `{allowed, mode,
-// policy_mode, reason}` inside the usual `{code, msg, data}` envelope, where
-// reason "INVALID_MODE" is a no whatever `allowed` says. It caches an answer
-// for five minutes, and a failed ask keeps the models (fail-open) for thirty
-// seconds; a 401 reads as allowed. Only an enterprise account has one, and
-// only while the config turns the feature on
-// (productFeatures.EnableEnterpriseCustomModelPolicy) — an absent flag is no
-// filtering at all, as the CLI's own gate reads it.
-const POLICY_TTL_MS = 5 * 60 * 1000
-const POLICY_FAIL_OPEN_MS = 30 * 1000
-const POLICY_ASK_MS = 1500
-const policies = new Map()
-
-const policyKey = (site, a) => `${site.id}|${a?.enterpriseId ?? ""}|${a?.uid ?? ""}`
-
-// customModelPolicy is the answer for this account, from the cache when it is
-// still good: { allowed, reason, failOpen }.
-async function customModelPolicy(site, a) {
-  const key = policyKey(site, a)
-  const hit = policies.get(key)
-  if (hit && Date.now() - hit.at < (hit.failOpen ? POLICY_FAIL_OPEN_MS : POLICY_TTL_MS)) return hit
-  const keep = (reason, failOpen) => ({ allowed: true, reason, failOpen })
-  let told = keep()
-  if (a?.enterpriseId) {
-    const headers = new Headers()
-    sign(site, a, headers)
-    headers.set("Accept", "application/json")
-    const path = `/v2/enterprises/${encodeURIComponent(a.enterpriseId)}/member-custom-model-policy/user-check`
-    try {
-      const res = await fetch(endpointOf(site, a) + path, { headers, signal: AbortSignal.timeout(POLICY_ASK_MS) })
-      if (res.status === 401) told = keep("unauthorized", false)
-      else if (!res.ok) told = keep(`HTTP ${res.status}`, true)
-      else {
-        const env = await res.json().catch(() => null)
-        const data = env && typeof env === "object" && env.data && typeof env.data === "object" ? env.data : env
-        if (env && typeof env.code === "number" && env.code !== 0) told = keep(`code ${env.code}`, true)
-        else if (!data || typeof data.allowed !== "boolean") told = keep("no answer shape", true)
-        else {
-          const reason = typeof data.reason === "string" ? data.reason : undefined
-          told = { allowed: data.allowed === true && reason !== "INVALID_MODE", reason, failOpen: false }
-        }
-      }
-    } catch (e) {
-      const why = e?.name === "TimeoutError" || e?.name === "AbortError" ? "timed out" : String(e?.message ?? e)
-      told = keep(why, true)
-    }
-  }
-  const out = { ...told, at: Date.now() }
-  if (policies.size > 64) policies.clear()
-  policies.set(key, out)
-  return out
-}
-
-// mayUseCustomModels is the answer for a list's enterprise models: a personal
-// account has none to filter, and the feature turned off (or absent from the
-// config) is no filtering, as the CLI's own gate reads it.
-async function mayUseCustomModels(site, a, cfg) {
-  if (!a?.enterpriseId) return { allowed: true, reason: "personal" }
-  if (cfg?.productFeatures?.EnableEnterpriseCustomModelPolicy !== true) return { allowed: true, reason: "feature off" }
-  return customModelPolicy(site, a)
-}
-
 async function liveModels(site, a) {
   const headers = new Headers()
   sign(site, a, headers)
@@ -5539,11 +6205,8 @@ async function liveModels(site, a) {
   // appends models tagged "custom" or "chat" too; those in a desktop's
   // config are its own local models, with their own url and apiKey, and
   // aren't WorkBuddy's to serve, so they stay out.
-  //
-  // The enterprise may forbid them to this member: that is what the policy
-  // above answers, and the CLI drops them from its list when it says no, so
-  // they are dropped here rather than offered and refused (see
-  // customModelPolicy).
+  // the enterprise may forbid its own models to this member: ask before
+  // listing them (customModelPolicy), as the CLI does
   if (cli && (await mayUseCustomModels(site, a, cfg)).allowed) {
     for (const d of models) {
       if (typeof d?.id === "string" && d.id.startsWith("custom:") && !seen.has(d.id)) add(d.id, d)
@@ -6048,17 +6711,22 @@ async function heardAnswer(res, format) {
 function makePlugin(site) {
   // the models of this site that refused tool results then the user's
   // message, for this run: their next chats go with replyAfterTools at once
-  const endsAfterTools = new Set()
+  const endsAfterTools = keptOf(site.id, "afterTools")
   // the system prompts this run WorkBuddy refused as an unapproved channel:
   // their next chats go with systemAsUser at once, not refused first
-  const refusedSystems = new Set()
+  const refusedSystems = keptOf(site.id, "moved")
   // the system prompts this run WorkBuddy refused as written and took with
   // OPENERS' comma: their next chats go with the comma set before the first
   // send, as a moved one goes moved. Without it every turn of that agent —
   // and every step of its tool loop — pays a refused round trip first, which
   // is latency on each request and a pattern of channel refusals on the
   // account. Bounded as refusedSystems is.
-  const commaSystems = new Set()
+  const commaSystems = keptOf(site.id, "comma")
+  // the models this site said are offline (OFFLINE_TEXT), by when: left
+  // out of its models (shown) until a week has passed or one is answered
+  const offline = offlineKept(site.id)
+  // each is the run's and the next's: kept in STATE_FILE (keep), as digests
+  // for the system prompts (digestOf)
   return async ({ client, magpie }) => {
   // each account's list as last read, for FREE_ONLY: {at, list}
   const lists = new Map()
@@ -6105,6 +6773,14 @@ function makePlugin(site) {
     const free = ms.filter((m) => m.free)
     if (!free.length) throw new Error(`${site.name} lists no free model, and "Free models only" is on`)
     return free
+  }
+  // shown is a list (by id) without the models this site said are offline
+  // (offline): an account's own list, a key's and the one declared alike,
+  // on either site and for an enterprise's account too
+  const shown = (ms) => {
+    if (!offline.size || !ms || typeof ms !== "object") return ms
+    const now = Date.now()
+    return Object.fromEntries(Object.entries(ms).filter(([id]) => !isOffline(offline, id, now)))
   }
   // withSpeech is a list with the speech models on it (speechModels); with
   // "Free models only" on it has none, as WorkBuddy names no price for them
@@ -6172,7 +6848,7 @@ function makePlugin(site) {
       p.name ??= site.name
       p.npm ??= NPM
       p.api ??= api(site)
-      p.models = { ...configModels(site), ...speechConfig(site), ...(p.models ?? {}) }
+      p.models = shown({ ...configModels(site), ...speechConfig(site), ...(p.models ?? {}) })
     },
     // the conversation's id, which the chats below carry to WorkBuddy:
     // magpie's (or OpenCode's) session for this request, when it names one
@@ -6191,19 +6867,19 @@ function makePlugin(site) {
           const a = keyAccount(auth)
           if (!a || !remoteConfig(a.key)) {
             if (freeOnly()) throw new Error(`${site.name} lists no prices for this key, and "Free models only" is on`)
-            return provider.models
+            return shown(provider.models)
           }
           let ms
           try {
             ms = await listed(a, true)
           } catch (e) {
             if (freeOnly()) throw e
-            return provider.models
+            return shown(provider.models)
           }
-          if (!ms.length && !freeOnly()) return provider.models
-          return withSpeech(Object.fromEntries(onlyFree(ms).map((m) => [m.id, modelOf(site, provider, m)])), provider)
+          if (!ms.length && !freeOnly()) return shown(provider.models)
+          return shown(withSpeech(Object.fromEntries(onlyFree(ms).map((m) => [m.id, modelOf(site, provider, m)])), provider))
         }
-        if (auth?.type !== "oauth" || !(auth.access || auth.source)) return provider.models
+        if (auth?.type !== "oauth" || !(auth.access || auth.source)) return shown(provider.models)
         let ms
         try {
           const a = await current(site, client, auth)
@@ -6213,14 +6889,20 @@ function makePlugin(site) {
           // that cost credits: the failure goes up, and magpie keeps the
           // list it had
           if (freeOnly()) throw e
-          return provider.models
+          return shown(provider.models)
         }
-        if (!ms.length && !freeOnly()) return provider.models
-        return withSpeech(Object.fromEntries(onlyFree(ms).map((m) => [m.id, modelOf(site, provider, m)])), provider)
+        if (!ms.length && !freeOnly()) return shown(provider.models)
+        return shown(withSpeech(Object.fromEntries(onlyFree(ms).map((m) => [m.id, modelOf(site, provider, m)])), provider))
       },
     },
     auth: {
       provider: site.id,
+      // magpie's hook (OpenCode ignores it): which two sign-ins are one
+      // account. WorkBuddy names an account by its nickname, else its
+      // phone, so one renamed since its last sign-in was added again under
+      // its new name, beside its own row (Yanzhongixuy on X: "31" beside
+      // 17100571056, which still said to sign in again).
+      same: sameAccount,
       // magpie renews a browser sign-in LEAD_MS before its end, once for
       // the account, before its requests, models and usage ask. The lead
       // stays short: magpie's host takes any lead up to a day, and a sign-in
@@ -6300,7 +6982,6 @@ function makePlugin(site) {
             const keyed = stored?.type === "api" ? keyAccount(stored) : null
             if (stored?.type !== "oauth" && !keyed) throw new Error(`${site.name} isn't signed in`)
             let a = keyed ?? (await current(site, client, stored))
-            noteIdentity(site, a.uid)
             const req = input instanceof Request ? input : null
             const route = speechRoute(req ? req.url : input)
             if (route) return spoken(route, a, stored, getAuth, req, init)
@@ -6354,8 +7035,7 @@ function makePlugin(site) {
             const extraConv = completion && chat ? extraConversation(chat, session) : ""
             const signedWith = extraConv ? extraFieldsOn(chat, extraScope(site, a, chat.model, extraConv)) : 0
             if (signedWith) changed = true
-            const chatModel = chat && typeof chat === "object" && typeof chat.model === "string" ? chat.model : undefined
-            chatHeaders(site, headers, chatModel)
+            chatHeaders(site, headers, chat?.model)
             let who = scopeOf(a)
             let ids = attendChat(headers, chat, session, who)
             // the growth event WorkBuddy AI's client sends with a chat (#691),
@@ -6382,12 +7062,10 @@ function makePlugin(site) {
               const z = gzipped(completion, b)
               if (z) headers.set("Content-Encoding", "gzip")
               else headers.delete("Content-Encoding")
-              // The caller's own abort reaches the upstream: a `Request` as the
-              // input carries its signal there, not in `init`. With neither, the cap
-              // this request already claims in `X-Stainless-Timeout` is what bounds
-              // it — a stalled answer used to hang the turn with nothing to stop it.
-              const signal = init?.signal ?? req?.signal ?? AbortSignal.timeout(STAINLESS_TIMEOUT_S * 1000)
-              return fetch(moved(site, a, String(req ? req.url : input)), { ...init, method: init?.method ?? req?.method, headers, body: z ?? b, signal }).catch((e) => unanswered(site, a, z ?? b, e, signal))
+              return fetch(moved(site, a, String(req ? req.url : input)), { ...init, method: init?.method ?? req?.method, headers, body: z ?? b }).then(
+                (res) => emptyRefusal(site, a, res, init?.signal),
+                (e) => unanswered(site, a, z ?? b, e, init?.signal),
+              )
             }
             // a 401 is answered once, on whichever try meets it: by a
             // sign-in with another access token (reissued), the request
@@ -6411,6 +7089,10 @@ function makePlugin(site) {
             }
             const resendable = (b) => b == null || typeof b === "string" || b instanceof ArrayBuffer || ArrayBuffer.isView(b)
             const send = async (b) => {
+              // a sign-in WorkBuddy refused, its refresh token turned away
+              // too, is answered so again without sending (refusedRefresh)
+              const known = !renewed && refusedSignIn(site, a)
+              if (known) return out(known, true)
               const res = await post(b)
               if (res.status !== 401) return res
               if (renewed) return out("it refused the token renewed for it too", invalidToken(res), res)
@@ -6427,6 +7109,7 @@ function makePlugin(site) {
               renewed = true
               a = r.a
               sign(site, a, headers)
+              chatHeaders(site, headers, model)
               ids = reattend(headers, ids, who, (who = scopeOf(a)))
               const again = await post(b)
               if (again.status !== 401) return again
@@ -6437,7 +7120,7 @@ function makePlugin(site) {
             const model = chat?.model
             // a system prompt WorkBuddy refused before goes as the user's
             // words at once (see systemAsUser)
-            const sysKey = native ? "" : systemKeyOf(chat)
+            const sysKey = native ? "" : digestOf(systemKeyOf(chat))
             if (sysKey && refusedSystems.has(sysKey) && systemAsUserOn(chat)) changed = true
             // a system prompt whose comma passed once goes with the comma
             // set before the first send (see commaSystems), the way one
@@ -6452,10 +7135,12 @@ function makePlugin(site) {
             if (!native && endsAfterTools.has(model) && replyAfterToolsOn(chat)) changed = true
             if (changed) body = JSON.stringify(chat)
             else if (grownFor) body = withVars(body, chat.extra_vars)
-            // the two fields the switches ask for go in as bytes (bodyFields,
-            // withFields): never by rewriting the chat, which a long session
-            // may not afford (plugins#461)
+            // this fork's two body fields go in as bytes, before the closing
+            // brace, so a long chat is still parsed once and not written out
             if (!native) body = withFields(body, bodyFields(chat))
+            // a chat that offered tools may be waiting on a call DeepSeek's
+            // closing tags are all that is left of (undsml)
+            const offered = completion && offersTools(chat)
             chat = null
             let res = await send(body)
             // a signature WorkBuddy's own signing didn't make — a session
@@ -6502,32 +7187,50 @@ function makePlugin(site) {
                 // vendor's check, so this system prompt's next chats go
                 // with it set before the first send
                 else if (sysKey && roles.has("system")) {
-                  commaSystems.add(sysKey)
-                  if (commaSystems.size > 256) commaSystems.delete(commaSystems.values().next().value)
+                  keep(commaSystems, site.id, "comma", sysKey)
                 }
               }
               const moved = res.status === 400 && REFUSED.test(text) && sysKey && !refusedSystems.has(sysKey) ? systemAsUser(body) : null
               if (moved) {
-                refusedSystems.add(sysKey)
-                if (refusedSystems.size > 256) refusedSystems.delete(refusedSystems.values().next().value)
+                keep(refusedSystems, site.id, "moved", sysKey)
                 body = moved
                 res = await send(shaped(body))
                 if (res.status === 400) text = await res.text()
               }
               const again = res.status === 400 && !endsAfterTools.has(model) && AFTER_TOOLS_REFUSED.test(text) ? replyAfterTools(body) : null
               if (again) {
-                endsAfterTools.add(model)
+                keep(endsAfterTools, site.id, "afterTools", model)
                 res = await send(again)
               } else if (res.status === 400) {
                 res = new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
               }
             }
             if (ours.has(res)) return res
+            // a model WorkBuddy says is offline, though its list names it
+            // (plugins#2158): it leaves this site's models, and the reply
+            // says so in words magpie reads as the model retired, not the
+            // account at fault (offlineAnswer)
+            if (res.status >= 400) {
+              const text = await res.text()
+              const off = offlineSaid(text, model)
+              if (off) {
+                keepOffline(offline, site.id, off.id)
+                return offlineAnswer(site, res, text, off, off.replacement ? await effortList(a) : null)
+              }
+              res = new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
+            } else if (model && offline.has(model)) {
+              // answered: it is served again
+              dropOffline(offline, site.id, model)
+            }
             // renewed here: a mark the account had comes off
-            if (res.status >= 400) return explained(res, native && !nativeOf(site, model) && [400, 404, 500].includes(res.status) ? messagesHint(site, model) : "")
+            if (res.status >= 400) return explained(res,native && !nativeOf(site, model) && [400, 404, 500].includes(res.status) ? messagesHint(site, model) : "")
             // kept as the account it went as, after any renewal
             const keptFor = extraConv ? extraScope(site, a, model, extraConv) : ""
-            const told = native ? res : coalesced(await extraKept(unsaid(await renamed(res, names)), keptFor), FLUSH_MS, extraTap(keptFor))
+            const relayed = async () => {
+              const r = await renamed(res, names)
+              return unsaid(offered ? await undsml(r, site) : r)
+            }
+            const told = native ? res : coalesced(await extraKept(await relayed(), keptFor), FLUSH_MS, extraTap(keptFor))
             // the ids are the ones the chat went with, after any renewal
             const conv = headers.get("X-Conversation-ID") ?? ""
             const t = step && conv ? { ...step, conv, turn: headers.get("X-Conversation-Request-ID") ?? "", message: headers.get("X-Conversation-Message-ID") ?? "" } : null
@@ -6729,6 +7432,69 @@ const EXHAUSTED_HINT =
 // another error, and insufficient_quota would rest the account as out of credit.
 const EXHAUSTED_TEXT = /credits exhausted|额度已用尽|["']code["']\s*:\s*["']?14018(?![\d.])/i
 
+// OFFLINE_TEXT is WorkBuddy's word that it serves a model no more, while its
+// /v3/config still lists it: www.workbuddy.ai answered every request for
+// gemini-4-hydrogen 400 code 11166, "model [gemini-4-hydrogen] is offline
+// since 2026-12-03 (replacement: gemini-3.5-flash)", and listed the model
+// all the same (plugins#2158, zqhGeek, 2026-12-07). The id, the date and the
+// replacement are read from it. The code is matched whole, as with 14018.
+const OFFLINE_CODE = 11166
+const OFFLINE_TEXT = /model \[([^\]\s]{1,200})\] is offline since ([^\s()]{1,40})(?:\s*\(replacement:\s*([^\s()]{1,200})\))?/i
+
+// offlineSaid reads a failed reply's body as WorkBuddy saying the model is
+// offline (OFFLINE_CODE, OFFLINE_TEXT): {id, since, replacement, msg}, the
+// id the one its words name, else the request's (model). null for any other
+// failure.
+function offlineSaid(text, model) {
+  let v
+  try {
+    v = JSON.parse(text)
+  } catch {}
+  const at = v?.error && typeof v.error === "object" ? v.error : v && typeof v === "object" ? v : null
+  const codes = [at?.internal_code, at?.data?.code, at?.code, v?.code, v?.data?.code].filter((c) => c != null).map(Number)
+  const said = [at?.message, at?.msg, at?.data?.msg, v?.msg, v?.data?.msg, typeof v?.error === "string" ? v.error : undefined].find((s) => typeof s === "string" && OFFLINE_TEXT.test(s))
+  const m = (said ?? text).match(OFFLINE_TEXT)
+  if (!m && !codes.includes(OFFLINE_CODE)) return null
+  const id = m?.[1] || model
+  if (!id) return null
+  return { id, since: m?.[2] ?? "", replacement: m?.[3] ?? "", msg: (said ?? m?.[0] ?? "").trim() }
+}
+
+// offlineAnswer is the reply to a request for a model WorkBuddy said is
+// offline (offlineSaid), in the words magpie reads as the model retired:
+// only that model rests, the account keeps its sign-in and its other models,
+// and a routing group asks its next member (magpie's modelRetired and
+// modelRefused: "the model is retired", model_not_found). The replacement
+// WorkBuddy names is said, and whether this account has it (list, the
+// account's models; null when unread): the request goes nowhere else on its
+// own, as the user picks the model. text is the body res came with.
+function offlineAnswer(site, res, text, off, list) {
+  const has = off.replacement && Array.isArray(list) ? list.some((m) => m?.id === off.replacement) : null
+  const instead = !off.replacement
+    ? ""
+    : has === true
+      ? ` ${site.name} names ${off.replacement} as its replacement, which this account has: pick it instead.`
+      : has === false
+        ? ` ${site.name} names ${off.replacement} as its replacement, which this account's models don't include.`
+        : ` ${site.name} names ${off.replacement} as its replacement.`
+  const message =
+    `${off.msg || `model [${off.id}] is offline`} — ${site.name} serves ${off.id} no more: the model is retired there and not available, though ${site.name}'s model list still names it, ` +
+    `so it is left out of ${site.name}'s models.${instead}`
+  const headers = new Headers(res.headers)
+  headers.set("content-type", "application/json")
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  headers.set("X-Magpie-Sign-In", "kept")
+  const status = [400, 404, 410, 422].includes(res.status) ? res.status : 400
+  let v
+  try {
+    v = JSON.parse(text)
+  } catch {}
+  const requestId = requestIdOf(v, v?.error && typeof v.error === "object" ? v.error : v)
+  const error = { message, type: "invalid_request_error", code: "model_not_found", ...(requestId ? { request_id: requestId } : {}) }
+  return new Response(JSON.stringify({ error }), { status, statusText: status === res.status ? res.statusText : "Bad Request", headers })
+}
+
 // kept is an answer that went through, saying the sign-in is kept (the
 // built-in never cleared a WorkBuddy account's mark, as it never set one),
 // or "renewed" when it went through on a sign-in renewed for a 401, which
@@ -6858,4 +7624,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, seenIdentities, CN_WINDOWS, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, withVars, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS, yybClickId, click, CLICK_ID_ENV }
+export const _internal = { OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS, yybClickId, click, CLICK_ID_ENV }

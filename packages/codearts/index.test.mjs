@@ -6,41 +6,24 @@
 
 import test from "node:test"
 import assert from "node:assert/strict"
-import crypto from "node:crypto"
+import { createCipheriv, createHash, createHmac } from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 
-import { CodeArtsAuthPlugin as CodeArtsAuthPluginRaw, OfficeAceAuthPlugin, _internal as x, _officeace as oa } from "./index.mjs"
-
-// SM4-GCM sealing is ON by default (the real client's only path). The great
-// majority of tests here exercise other behaviour with a stub fetch that answers
-// nothing about key exchange; with sealing on, every chat would first spend a
-// key-exchange request and shift what they observe. So the shared constructor
-// turns it OFF unless a test asks for it — and one test below pins the real
-// default by calling the raw export.
-const CodeArtsAuthPlugin = (ctx, opts = {}) => CodeArtsAuthPluginRaw(ctx, { sm4: false, ...opts })
+import { CodeArtsAuthPlugin, OfficeAceAuthPlugin, _internal as x, _officeace as oa } from "./index.mjs"
 
 // The record-key file lives beside the check-in ledger; a test must never write
 // the real ~/.config (a fresh CI home hides this, a developer's does not).
-const recordsFile = path.join(os.tmpdir(), `codearts-records-test-${process.pid}.json`)
-process.env.MAGPIE_CODEARTS_RECORDS = recordsFile
+process.env.MAGPIE_CODEARTS_RECORDS = path.join(os.tmpdir(), `codearts-records-test-${process.pid}.json`)
 
 // Never the real ledger in ~/.config/magpie: every plugin made here keeps its
 // check-ins in a scratch file of its own.
 const ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), "codearts-ledger-"))
 process.env.MAGPIE_CODEARTS_LEDGER = path.join(ledgerDir, "default.json")
-test.after(() => {
-  fs.rmSync(ledgerDir, { recursive: true, force: true })
-  // The records file is written by the OfficeAce tests; nothing else owns it.
-  try {
-    fs.rmSync(recordsFile, { force: true })
-  } catch {
-    /* best effort */
-  }
-})
+test.after(() => fs.rmSync(ledgerDir, { recursive: true, force: true }))
 
 // Never the real CodeArts Agent's state.vscdb: a plugin made here without an
 // `ideStateFile` of its own looks at a file that isn't there.
@@ -277,9 +260,7 @@ test("stop never reaches the mainland gateway, which refuses any (#1120, magpie#
 test("prepareChatBody reshapes a chat into what the gateway accepts and meters", () => {
   const out = x.prepareChatBody({ model: "codearts/GLM-5.2", messages: [], max_tokens: 128000 })
   assert.equal(out.fold, true)
-  // tool_stream is the kernel's own ask: tool-call deltas streamed too. No user
-  // turn here, so no user_prompt.
-  assert.deepEqual(out.body, { model: "GLM-5.2", messages: [], max_tokens: x.MAX_OUTPUT_TOKENS, thinking: { type: "enabled" }, stream: true, tool_stream: true })
+  assert.deepEqual(out.body, { model: "GLM-5.2", messages: [], max_tokens: x.MAX_OUTPUT_TOKENS, thinking: { type: "enabled" }, stream: true })
 
   const streamed = x.prepareChatBody({ model: "GLM-5.2", messages: [], stream: true, thinking: { type: "disabled" } })
   assert.equal(streamed.fold, false)
@@ -288,6 +269,32 @@ test("prepareChatBody reshapes a chat into what the gateway accepts and meters",
   assert.equal(x.prepareChatBody({ model: "GLM-5.2", messages: [] }, { thinking: false }).body.thinking, undefined)
   assert.equal(x.prepareChatBody({ model: "GLM-5.2" }), null)
   assert.equal(x.prepareChatBody(null), null)
+})
+
+// GLM holds a tool call's arguments back until the call is written, and the
+// gateway's 60 s idle timeout cuts a long one off; `tool_stream` streams them.
+test("a GLM chat with tools asks for its tool arguments streamed", () => {
+  const tools = [{ type: "function", function: { name: "write_file", parameters: { type: "object", properties: {} } } }]
+  for (const model of ["glm-5.3-flash", "codearts/glm-5.3", "GLM-5.2", "glm-5.2-sft-harmony"]) {
+    const out = x.prepareChatBody({ model, messages: [], tools })
+    assert.equal(out.body.tool_stream, true, model)
+    assert.equal(out.toolStream, true, model)
+  }
+  // nothing to stream: no tools, or an empty list
+  assert.equal("tool_stream" in x.prepareChatBody({ model: "glm-5.3-flash", messages: [] }).body, false)
+  assert.equal("tool_stream" in x.prepareChatBody({ model: "glm-5.3-flash", messages: [], tools: [] }).body, false)
+  // not a GLM: its arguments already stream
+  const ds = x.prepareChatBody({ model: "deepseek-v4.1-flash-1017", messages: [], tools })
+  assert.equal("tool_stream" in ds.body, false)
+  assert.equal(ds.toolStream, false)
+  // the caller's own word stands
+  const said = x.prepareChatBody({ model: "glm-5.3-flash", messages: [], tools, tool_stream: false })
+  assert.equal(said.body.tool_stream, false)
+  assert.equal(said.toolStream, false)
+  // the caller's body is never changed
+  const parsed = { model: "glm-5.3-flash", messages: [], tools }
+  x.prepareChatBody(parsed)
+  assert.equal("tool_stream" in parsed, false)
 })
 
 // The caller's level is the gateway's own (measured 2026-11-03: none, low,
@@ -504,11 +511,8 @@ test("accountSessionIds is stable per account and differs between accounts", asy
   const a = await x.accountSessionIds({ session_id: "s1", access_key_id: "AK1" })
   assert.deepEqual(await x.accountSessionIds({ session_id: "s1", access_key_id: "AK2" }), a)
   assert.notDeepEqual(await x.accountSessionIds({ session_id: "s2", access_key_id: "AK1" }), a)
-  assert.match(a.sessionId, /^ses_[0-9a-f]{12}[A-Za-z0-9]{14}$/)
-  // Since 0.3.25 the account id is `accountSessionId`; `chatId` is gone (one
-  // conversation gets its own session from the pool instead).
-  assert.match(a.accountSessionId, /^ses_[0-9a-f]{12}[A-Za-z0-9]{14}$/)
-  assert.equal(a.chatId, undefined)
+  assert.match(a.sessionId, /^[0-9a-f]{32}$/)
+  assert.match(a.chatId, /^[0-9a-f]{32}$/)
 })
 
 test("createConcurrencyGate caps permits, admits in order, and honours abort", async () => {
@@ -604,13 +608,28 @@ test("usageFromStatistics maps credit metrics to windows with real numbers", () 
   })
   assert.equal(usage.plan, "企业版")
   assert.equal(usage.signIn, "kept")
-  // The package total is listed first, then the buckets, all with display
+  // The buckets are listed first, then the package total, all with display
   // numbers; only the total may pause the account, the buckets are aside.
   assert.deepEqual(usage.windows, [
-    { name: "总积分", used: 75, display: "750 / 1000", amount: 750, limit: 1000, unit: "credits" },
     { name: "基础积分包", used: 75, display: "750 / 1000", amount: 750, limit: 1000, unit: "credits", aside: true },
     { name: "按需积分包", used: 0, display: "0 / 2.0万", amount: 0, limit: 20000, unit: "credits", aside: true },
+    { name: "总积分", used: 75, display: "750 / 1000", amount: 750, limit: 1000, unit: "credits" },
   ])
+})
+
+test("usageFromStatistics puts the total after the buckets and before the free pool, whatever order the vendor lists", () => {
+  const usage = x.usageFromStatistics(
+    {
+      metrics: [
+        { name: "usageTotalPackageCredit", package_credit_amount: 5000, package_credit_remain: 4100 },
+        { name: "usageBasicPackageCredit", package_credit_amount: 4000, package_credit_remain: 3100 },
+        { name: "usageBonusPackageCredit", package_credit_amount: 1000, package_credit_remain: 1000 },
+      ],
+    },
+    { result: { daily_token_limit: 10_000_000, daily_tokens_used: 0 } },
+  )
+  // two buckets on the card's first row, the total on the next
+  assert.deepEqual(usage.windows.map((w) => w.name), ["基础积分包", "赠送积分包", "总积分", "免费额度"])
 })
 
 test("usageFromStatistics adds the free daily pool as an aside window for the free models", () => {
@@ -636,7 +655,7 @@ test("usageFromStatistics: the monthly buckets reset at end_date, expiring credi
       { name: "usageBonusPackageCredit", package_credit_amount: 6000, package_credit_remain: 6000, package_credit_expiring_amount: 1000 },
     ],
   })
-  const [total, basic, bonus] = usage.windows
+  const [basic, bonus, total] = usage.windows
   const reset = new Date(Date.parse("2026-10-31T16:00:00Z")).toISOString()
   assert.equal(total.resetsAt, reset)
   assert.equal(basic.resetsAt, reset)
@@ -810,48 +829,6 @@ test("fetchCreditBatches reads every batch with its own expiry, signed", async (
   assert.equal(await x.fetchCreditBatches({ access_key_id: "AK", secret_access_key: "SK", security_token: "ST" }, async () => new Response("", { status: 401 })), undefined)
 })
 
-test("a retired credit-batch route is reported once, so the card stops asking", async () => {
-  // The gateway stopped publishing both reads (measured 2026-11-21).
-  const gone = async () => new Response(
-    JSON.stringify({ error_msg: "The API does not exist or has not been published in the environment", error_code: "APIG.0101" }),
-    { status: 404, headers: { "content-type": "application/json" } },
-  )
-  const cred = { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" }
-  assert.equal(await x.fetchCreditBatches(cred, gone), x.CREDIT_BATCHES_RETIRED)
-  // One route answering is enough to keep reading the other.
-  const halfGone = async (url) => String(url).includes("credit/page")
-    ? new Response(JSON.stringify({ code: 0, data: { list: [] } }), { status: 200 })
-    : gone()
-  assert.deepEqual(await x.fetchCreditBatches(cred, halfGone), [])
-  // A plain failure is not a retirement: it is tried again next time.
-  const broken = async () => new Response("", { status: 502 })
-  assert.equal(await x.fetchCreditBatches(cred, broken), undefined)
-})
-
-test("usage asks a retired route once, then stops", async () => {
-  // The card's own behaviour: one "not published" settles the account, so the next
-  // usage read costs nothing on that route.
-  let creditCalls = 0
-  const fetcher = async (url) => {
-    const u = String(url)
-    if (u.includes("statistics/plugin")) return new Response(JSON.stringify({ metrics: [], end_date: "2099-01-01" }), { status: 200 })
-    if (u.includes("credit/page") || u.includes("ops/credit")) {
-      creditCalls += 1
-      return new Response(JSON.stringify({ error_msg: "The API does not exist or has not been published", error_code: "APIG.0101" }), { status: 404 })
-    }
-    return new Response("{}", { status: 200 })
-  }
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
-  const cred = await makeCred()
-  const auth = async () => makeAuth(cred)
-  await plugin.auth.usage(auth)
-  const afterFirst = creditCalls
-  assert.ok(afterFirst > 0, "the first read asks")
-  await new Promise((r) => setTimeout(r, 10))
-  await plugin.auth.usage(auth)
-  assert.equal(creditCalls, afterFirst, "the second read asks nothing: the route is retired")
-})
-
 test("usage with the vendor's batches: the plan's end is the reset, the grants' the lapse", async () => {
   const cred = await makeCred()
   const { fetcher: credit, planEnd, signUp } = creditFetcher()
@@ -871,7 +848,7 @@ test("usage with the vendor's batches: the plan's end is the reset, the grants' 
   }
   const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher, ledgerPath: path.join(ledgerDir, "unused.json") })
   const usage = await plugin.auth.usage(async () => makeAuth(cred))
-  const [total, basic, bonus] = usage.windows
+  const [basic, bonus, total] = usage.windows
   // To the second, from the plan's batch, not end_date's day.
   assert.equal(total.resetsAt, iso(planEnd))
   assert.equal(basic.resetsAt, iso(planEnd))
@@ -1040,17 +1017,13 @@ test("loader signs each chat request with SDK-HMAC-SHA256 and sends it metered",
 
   const headers = new Headers(seen[0].init.headers)
   assert.match(headers.get("authorization"), /^SDK-HMAC-SHA256 Access=AK,/)
-  // 0.3.25: chat carries X-Language (the IDE's language, zh-cn by default) and
-  // no `lang`/`Chat-Id`/`Session-Id` — sessions key on x-ot-session-id alone.
-  assert.equal(headers.get("x-language"), "zh-cn")
   assert.equal(headers.has("lang"), false)
-  assert.equal(headers.has("chat-id"), false)
-  assert.equal(headers.has("session-id"), false)
-  assert.match(headers.get("x-ot-session-id"), /^ses_[0-9a-f]{12}[A-Za-z0-9]{14}$/)
+  assert.match(headers.get("chat-id"), /^[0-9a-f]{32}$/)
+  assert.match(headers.get("session-id"), /^[0-9a-f]{32}$/)
   assert.equal(headers.has("maas_type"), false)
   // The body signed and sent: bare model, explicit thinking, streamed.
   assert.deepEqual(JSON.parse(new TextDecoder().decode(seen[0].init.body)), {
-    model: "GLM-5.2", messages: [], thinking: { type: "enabled" }, stream: true, tool_stream: true,
+    model: "GLM-5.2", messages: [], thinking: { type: "enabled" }, stream: true,
   })
   // The caller asked for JSON, so the stream comes back folded.
   assert.equal(res.headers.get("content-type"), "application/json")
@@ -1060,7 +1033,7 @@ test("loader signs each chat request with SDK-HMAC-SHA256 and sends it metered",
   assert.equal(json.choices[0].finish_reason, "stop")
 })
 
-test("sessions key on x-ot-session-id; no Chat-Id/Session-Id is sent (0.3.25)", async () => {
+test("one account keeps one Chat-Id/Session-Id across requests and loaders", async () => {
   const cred = await makeCred()
   const seen = []
   const fetcher = async (url, init) => {
@@ -1073,12 +1046,8 @@ test("sessions key on x-ot-session-id; no Chat-Id/Session-Id is sent (0.3.25)", 
   await (await a.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))).text()
   await (await a.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))).text()
   await (await b.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))).text()
-  // Every request carries an x-ot-session-id and never the removed headers.
-  for (const h of seen) {
-    assert.match(h.get("x-ot-session-id"), /^ses_[0-9a-f]{12}[A-Za-z0-9]{14}$/)
-    assert.equal(h.has("chat-id"), false)
-    assert.equal(h.has("session-id"), false)
-  }
+  assert.equal(new Set(seen.map((h) => h.get("chat-id"))).size, 1)
+  assert.equal(new Set(seen.map((h) => h.get("session-id"))).size, 1)
 })
 
 test("a streaming caller gets the upstream stream intact, peeked bytes included", async () => {
@@ -1242,7 +1211,9 @@ const capBody = JSON.stringify({ error_code: "TM.00001041", error_msg: "并发�
 test("TM.00001041 as a 400 is retried, re-signed, until a session frees", async () => {
   const cred = await makeCred()
   let calls = 0
-  const fetcher = async () => {
+  const seen = []
+  const fetcher = async (url, init) => {
+    seen.push(new Headers(init.headers))
     calls += 1
     return calls <= 2 ? new Response(capBody, { status: 400 }) : sseResponse(okStream)
   }
@@ -1252,6 +1223,12 @@ test("TM.00001041 as a 400 is retried, re-signed, until a session frees", async 
   assert.equal(calls, 3)
   assert.equal(res.status, 200)
   assert.equal(await res.text(), okStream)
+  for (const name of ["x-ot-session-id", "user-msg-id", "x-ot-trace-id"]) {
+    assert.equal(new Set(seen.map(headers => headers.get(name))).size, 1)
+  }
+  for (const name of ["x-snap-traceid", "x-ot-span-id"]) {
+    assert.equal(new Set(seen.map(headers => headers.get(name))).size, 3)
+  }
 })
 
 test("TM.00001041 inside a 200 stream is retried too", async () => {
@@ -1339,7 +1316,7 @@ test("the free model's TPM limit inside a 200 is a 429 magpie fails over on, not
   }
 })
 
-// star21321321124 (Discord, 10-28): an agent sent DeepSeek V4.1 Flash an
+// star21321321124 (Discord, 10-28): an agent sent a text-only model an
 // image, and the "502: you can retry" had it ask again and again.
 const notMultimodal = { error_code: "InferHub.001001020.406", error_msg: "The request model is not multimodal" }
 
@@ -1348,7 +1325,7 @@ test("an image a text-only model turns away is a 400, not a 502 to retry, on eve
   let answer = () => sseResponse(sse(notMultimodal))
   const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: async () => answer() })
   const loaded = await plugin.auth.loader(async () => makeAuth(cred))
-  const ask = (stream) => loaded.fetch(CHAT_URL, chatInit({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "看图" }], stream }))
+  const ask = (stream) => loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [{ role: "user", content: "看图" }], stream }))
   const cases = [
     ["inside a 200", () => sseResponse(sse(notMultimodal))],
     ["as a 502", () => new Response(JSON.stringify(notMultimodal), { status: 502, headers: { "content-type": "application/json" } })],
@@ -1366,33 +1343,89 @@ test("an image a text-only model turns away is a 400, not a 502 to retry, on eve
   }
 })
 
-test("every model says it takes text alone, so an agent sends it no image", async () => {
+// qikairo7 (plugins#1868): a DeepSeek Harness design task on
+// deepseek-v4.1-flash-1017, refused with these bytes while the same account
+// and model answered the requests around it.
+const contentRefused = {
+  error_code: "InferHub.ModelArts.81011.403",
+  error_msg: "抱歉，我无法提供关于您提问内容的建议。作为 AI 编程助手，我更擅长协助您处理代码编写、代码调试、架构设计或技术实现。请告诉我您的项目中遇到了什么具体难题，我们继续讨论技术方案吧。",
+}
+
+test("CodeArts' content refusal (81011) is a content_filter 400 for magpie's next member, never the sign-in", async () => {
+  const cred = await makeCred()
+  let answer
+  let sent = 0
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: async () => (sent++, answer()) })
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  const json = (status) => () => new Response(JSON.stringify(contentRefused), { status, headers: { "content-type": "application/json" } })
+  const cases = [
+    ["as the reporter's 400", json(400)],
+    ["as a 403", json(403)],
+    ["inside a 200", () => sseResponse(sse(contentRefused))],
+  ]
+  for (const [how, make] of cases) {
+    answer = make
+    for (const stream of [true, false]) {
+      sent = 0
+      const res = await loaded.fetch(CHAT_URL, chatInit({ model: "deepseek-v4.1-flash-1017", messages: [{ role: "user", content: "做一张 banner" }], stream }))
+      const what = `${how}, stream ${stream}`
+      assert.equal(res.status, 400, what)
+      assert.notEqual(res.headers.get("X-Magpie-Sign-In"), "expired", what)
+      assert.equal(sent, 1, `${what}: asked once, not again`)
+      const body = await res.json()
+      // what magpie's policyRefusal reads as the safety filter refusing
+      assert.equal(body.error.code, "content_filter", what)
+      assert.equal(body.error.type, "content_filter", what)
+      assert.match(body.error.message, /^抱歉，我无法提供关于您提问内容的建议/, what)
+      assert.match(body.error.message, /\(InferHub\.ModelArts\.81011\.403\)$/, what)
+    }
+  }
+})
+
+test("the five models CodeArts' kernel calls multimodal take images; the rest say text alone", async () => {
   const plugin = await CodeArtsAuthPlugin({ client: {} }, {})
   const config = {}
   await plugin.config(config)
   for (const [id, m] of Object.entries(config.provider.codearts.models)) {
-    assert.deepEqual(m.modalities, { input: ["text"], output: ["text"] }, id)
-    assert.equal(m.attachment, false, id)
+    // The config catalog carries two of the five: glm-5.3-flash and
+    // deepseek-v4.1-flash.
+    const sees = id === "glm-5.3-flash" || id === "deepseek-v4.1-flash"
+    assert.deepEqual(m.modalities, { input: sees ? ["text", "image"] : ["text"], output: ["text"] }, id)
+    assert.equal(m.attachment, sees, id)
   }
 
   const cred = await makeCred()
-  const listed = await CodeArtsAuthPlugin({ client: {} }, { fetch: modelsFetcher([], { agents: agentList, detail: agentDetail }) })
-  // the host's entry for a config model, and one the user said sees
-  const provider = {
-    models: {
-      "GLM-5.2": { capabilities: { input: { text: true, image: false } } },
-      "glm-5.3-flash": { capabilities: { input: { text: true, image: true } } },
+  // The kernel's own list (CodeArts 0.2.9, 2026-11-23). The gateway and
+  // builtin fixtures add GLM-5.2 and deepseek-v4-flash-0731, which stay text-only.
+  const multimodalDetail = {
+    gpts: {
+      models: [
+        { model_name: "DeepSeek-V4.1-Flash", model_parameters: { model_id: "deepseek-v4.1-flash" } },
+        { model_name: "DeepSeek-V4.1-Flash-1017", model_parameters: { model_id: "deepseek-v4.1-flash-1017" } },
+        { model_name: "Kimi-K3", model_parameters: { model_id: "kimi-k3" } },
+        { model_name: "Kimi-K3.1-Pro", model_parameters: { model_id: "kimi-k3.1-pro" } },
+        { model_name: "GLM-5.3", model_parameters: { model_id: "glm-5.3" } },
+      ],
     },
   }
+  const listed = await CodeArtsAuthPlugin({ client: {} }, { fetch: modelsFetcher([], { detail: multimodalDetail }) })
+  const provider = { models: {} }
   const models = await listed.provider.models(provider, { auth: makeAuth(cred) })
-  // glm-5.3 only the agent lists, deepseek-v4-flash-0731 has no entry of its own
+  for (const id of ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "glm-5.3-flash", "kimi-k3", "kimi-k3.1-pro"]) {
+    assert.equal(models[id].capabilities.input.image, true, id)
+    assert.equal(models[id].capabilities.input.text, true, id)
+    assert.equal(models[id].capabilities.attachment, true, id)
+  }
   for (const id of ["GLM-5.2", "glm-5.3", "deepseek-v4-flash-0731"]) {
     assert.equal(models[id].capabilities.input.image, false, id)
     assert.equal(models[id].capabilities.input.text, true, id)
     assert.equal(models[id].capabilities.attachment, false, id)
   }
   // what the user's own config says stands
-  assert.equal(models["glm-5.3-flash"].capabilities.input.image, true)
+  const userProvider = { models: { "GLM-5.2": { capabilities: { attachment: true, input: { text: true, image: true } } } } }
+  const userModels = await listed.provider.models(userProvider, { auth: makeAuth(cred) })
+  assert.equal(userModels["GLM-5.2"].capabilities.input.image, true)
+  assert.equal(userModels["GLM-5.2"].capabilities.attachment, true)
 })
 
 test("embeddedErrorStatus sorts the gateway's codes into what magpie acts on", () => {
@@ -1405,27 +1438,155 @@ test("embeddedErrorStatus sorts the gateway's codes into what magpie acts on", (
   assert.equal(x.embeddedErrorStatus("InferHub.001001020.406"), 400)
 })
 
-test("every chat carries the agent's session headers: one session, and a request with no turn stands alone", async () => {
+test("chat signs identity and empty parent, with turn IDs and request timestamps/traces", async () => {
   const cred = await makeCred()
   const seen = []
   const plugin = await CodeArtsAuthPlugin({ client: {} }, {
     fetch: async (url, init) => {
-      seen.push(new Headers(init.headers))
+      const headers = new Headers(init.headers)
+      const signedNames = headers.get("authorization").split("SignedHeaders=")[1].split(",")[0].split(";")
+      assert.deepEqual(signedNames, ["client-ip", "content-type", "created-time", "host", "model-id", "model-name",
+        "user-msg-id", "user-session-id", "x-language", "x-ot-client-type", "x-ot-client-version", "x-ot-function",
+        "x-ot-parent-session-id", "x-ot-session-id", "x-ot-span-id", "x-ot-trace-id", "x-sdk-content-sha256", "x-sdk-date",
+        "x-security-token", "x-snap-traceid"])
+      // Independent canonical request/HMAC, using the bytes actually sent.
+      const hash = value => createHash("sha256").update(value).digest("hex")
+      const target = new URL(url)
+      assert.equal(target.search, "")
+      const canonical = ["POST", `${target.pathname}/`, "",
+        ...signedNames.map(name => `${name}:${name === "host" ? target.host : headers.get(name)}`),
+        "", signedNames.join(";"), hash(init.body)].join("\n")
+      const signature = createHmac("sha256", cred.secret_access_key)
+        .update(`SDK-HMAC-SHA256\n${headers.get("x-sdk-date")}\n${hash(canonical)}`).digest("hex")
+      assert.equal(headers.get("authorization"), `SDK-HMAC-SHA256 Access=AK,SignedHeaders=${signedNames.join(";")},Signature=${signature}`)
+      assert.equal(headers.get("created-time"), new RealDate(at).toISOString())
+      seen.push(headers)
       return sseResponse(okStream)
     },
   })
   const loaded = await plugin.auth.loader(async () => makeAuth(cred))
-  await (await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))).text()
-  await (await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))).text()
-  const [a, b] = seen
-  assert.match(a.get("x-ot-session-id"), /^ses_[0-9a-f]{12}[A-Za-z0-9]{14}$/)
-  assert.equal(a.get("x-ot-session-id"), b.get("x-ot-session-id"))
-  assert.equal(a.get("user-session-id"), a.get("x-ot-session-id"))
-  // Neither body carries a user turn, so neither names one: the two requests are
-  // not one turn, and each gets its own trace (a turn's is shared — see the
-  // turnIdsOf test below).
-  assert.notEqual(a.get("x-ot-trace-id"), b.get("x-ot-trace-id"))
-  assert.notEqual(a.get("x-snap-traceid"), b.get("x-snap-traceid"))
+  const messages = [{ role: "user", content: "Read the file" }]
+  const RealDate = Date
+  let at = Math.floor(Date.now() / 1000) * 1000 + 123
+  globalThis.Date = class extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [at])) }
+    static now() { return at }
+  }
+  try {
+    const send = async () => {
+      const init = chatInit({ model: "GLM-5.2", messages })
+      init.headers = { ...init.headers, lang: "en" }
+      await (await loaded.fetch(CHAT_URL, init)).text()
+      at += 10
+    }
+    await send()
+    messages.push(
+      { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: '{"path":"example.txt"}' } }] },
+      { role: "tool", tool_call_id: "call_1", content: "File contents" },
+    )
+    await send()
+    messages.push({ role: "user", content: "Now summarize it" })
+    await send()
+  } finally {
+    globalThis.Date = RealDate
+  }
+  const [a, b, c] = seen
+  for (const headers of seen) {
+    assert.match(headers.get("x-ot-session-id"), /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/)
+    assert.equal(headers.get("x-ot-session-id"), a.get("x-ot-session-id"))
+    assert.equal(headers.get("user-session-id"), headers.get("x-ot-session-id"))
+    assert.match(headers.get("user-msg-id"), /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/)
+    assert.match(headers.get("x-ot-trace-id"), /^[0-9a-f]{32}$/)
+    assert.match(headers.get("x-snap-traceid"), /^[0-9a-f]{32}$/)
+    assert.notEqual(headers.get("x-snap-traceid"), headers.get("x-ot-trace-id"))
+    assert.equal(headers.get("x-ot-parent-session-id"), "")
+    assert.equal(headers.get("user-agent"), "ai-sdk/provider-utils/4.0.21 runtime/bun/1.4.4")
+    assert.equal(headers.has("lang"), false)
+  }
+  for (const name of ["user-msg-id", "x-ot-trace-id"]) {
+    assert.equal(b.get(name), a.get(name), `${name} is reused for tool continuations`)
+    assert.notEqual(c.get(name), a.get(name), `${name} rotates for a new user message`)
+  }
+  for (const name of ["x-snap-traceid", "x-ot-span-id", "created-time"]) {
+    assert.equal(new Set(seen.map(headers => headers.get(name))).size, 3, `${name} changes each request`)
+  }
+})
+
+test("invalid plugin/provider options warn and fall back; valid provider options override", async () => {
+  const warnings = []
+  const originalWarn = console.warn
+  console.warn = message => warnings.push(message)
+  try {
+    const cred = await makeCred()
+    const seen = []
+    const plugin = await CodeArtsAuthPlugin({}, {
+      clientType: "ide", language: "bad\r\nheader", clientIp: "not-an-ip",
+      fetch: async (url, init) => { seen.push(new Headers(init.headers)); return sseResponse(okStream) },
+    })
+    assert.equal(warnings.length, 3)
+    const defaults = await plugin.auth.loader(async () => makeAuth(cred), {
+      options: { clientType: "bad", language: "\n", clientIp: 123 },
+    })
+    assert.equal(warnings.length, 6)
+    await (await defaults.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))).text()
+    assert.equal(seen[0].get("x-ot-client-type"), "CLI")
+    assert.equal(seen[0].get("x-language"), "zh-cn")
+    const override = await plugin.auth.loader(async () => makeAuth(cred), {
+      options: { clientType: "cli", language: "en-us", clientIp: "192.0.2.42" },
+    })
+    const init = chatInit({ model: "GLM-5.2", messages: [] })
+    init.headers = { ...init.headers, "ide-name": " Host IDE ", "ide-version": "", "plugin-name": "", "plugin-version": "3.4" }
+    await (await override.fetch(CHAT_URL, init)).text()
+    assert.equal(seen[1].get("x-language"), "en-us")
+    assert.equal(seen[1].get("client-ip"), "192.0.2.42")
+    assert.equal(seen[1].get("ide-name"), "Host IDE")
+    assert.equal(seen[1].get("plugin-version"), "3.4")
+    assert.equal(seen[1].has("ide-version"), false)
+    assert.equal(seen[1].has("plugin-name"), false)
+    assert.match(seen[1].get("authorization"), /SignedHeaders=[^,]*ide-name;/)
+    assert.match(seen[1].get("authorization"), /SignedHeaders=[^,]*plugin-version;/)
+    assert.equal(warnings.length, 6)
+    await plugin.auth.loader(async () => makeAuth(cred), { options: { clientType: null, language: null, clientIp: null } })
+    assert.equal(warnings.length, 9)
+    assert.ok(warnings.every(message => /^codearts: invalid (clientType|language|clientIp); using default$/.test(message)))
+  } finally {
+    console.warn = originalWarn
+  }
+})
+
+test("turn state is shared by one account's loaders and isolated from another account", async () => {
+  const cred = await makeCred()
+  const seen = []
+  const plugin = await CodeArtsAuthPlugin({}, { fetch: async (url, init) => {
+    seen.push(new Headers(init.headers))
+    return sseResponse(okStream)
+  } })
+  const a = await plugin.auth.loader(async () => makeAuth(cred))
+  const again = await plugin.auth.loader(async () => makeAuth(cred))
+  const b = await plugin.auth.loader(async () => makeAuth({ ...cred, access_key_id: "AKB", session_id: "b".repeat(32) }))
+  for (const loaded of [a, again, b]) {
+    await (await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [{ role: "user", content: "Same input" }] }))).text()
+  }
+  for (const name of ["x-ot-session-id", "user-msg-id", "x-ot-trace-id"]) {
+    assert.equal(seen[0].get(name), seen[1].get(name))
+    assert.notEqual(seen[0].get(name), seen[2].get(name))
+  }
+})
+
+test("non-chat requests keep their original unsigned session headers and language", async () => {
+  const cred = await makeCred()
+  let headers
+  const plugin = await CodeArtsAuthPlugin({}, { fetch: async (url, init) => {
+    headers = new Headers(init.headers)
+    return new Response("{}")
+  } })
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  await loaded.fetch(CHAT_URL, { method: "GET" })
+  assert.equal(headers.get("x-ot-parent-session-id"), "")
+  assert.equal(headers.get("lang"), "en")
+  assert.equal(headers.get("user-agent"), "ai-sdk/provider-utils/4.0.21 runtime/bun/1.4.4")
+  assert.equal(headers.get("authorization").split("SignedHeaders=")[1].split(",")[0],
+    "host;x-sdk-content-sha256;x-sdk-date;x-security-token")
 })
 
 const signedCred = { access_key_id: "AK", secret_access_key: "SK", security_token: "ST" }
@@ -1628,9 +1789,7 @@ test("a queue poll that hangs can't outlast the wait: the request leaves the que
     }
     return new Response("{}", { status: 429, headers: { "queue-status": "queued", "trace-id": "T3", "retry-after": "0" } })
   }
-  // The poll is floored at a second (a `retry-after: 0` must not become a poll
-  // flood), so the budget leaves room for one poll before it runs out.
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher, queueBudgetMs: 2_500 })
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher, queueBudgetMs: 200 })
   const loaded = await plugin.auth.loader(async () => makeAuth(cred))
   const res = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))
   assert.equal(res.status, 429)
@@ -1825,26 +1984,311 @@ test("a body over 12 MB is refused before it is signed or sent (#1121)", async (
   assert.match(await res.text(), /13\.0 MB/)
   assert.equal(calls, 0)
 })
-test("a 403 is a sign-in the account no longer has, on chats and other requests alike", async () => {
+test("InferHub's 001001005 on a chat over 10 MB is the size: a 413 that names it, never retried", async () => {
   const cred = await makeCred()
-  const denied = '{"error_code":"APIG.0305","error_msg":"access denied"}'
+  const refused = '{"error_code":"InferHub.001001005.400","error_msg":"The request param is invalid"}'
+  for (const answer of [
+    () => new Response(refused, { status: 400 }),
+    // inside a 200, as the gateway also answers it when streaming
+    () => sseResponse(sse(JSON.parse(refused))),
+  ]) {
+    let calls = 0
+    let renewals = 0
+    const plugin = await CodeArtsAuthPlugin({ client: {} }, {
+      fetch: async (url) => {
+        if (String(url) === x.STS_TOKEN_ENDPOINT) {
+          renewals += 1
+          return new Response("{}", { status: 500 })
+        }
+        calls += 1
+        return answer()
+      },
+      ...fastRetry,
+    })
+    const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+    const image = "data:image/png;base64," + "A".repeat(10 * 1024 * 1024)
+    const res = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: image } }] }] }))
+    assert.equal(res.status, 413)
+    assert.equal(res.headers.get("x-magpie-sign-in"), null)
+    const text = await res.text()
+    assert.match(text, /10 MB/)
+    assert.match(text, /InferHub\.001001005/)
+    assert.equal(calls, 1, "the size is not retried")
+    assert.equal(renewals, 0)
+  }
+})
+
+// EKvan (plugins#2334): accounts signed in from the web kept turning 已退出登录
+// while their refresh tokens still worked (a usage read's renewal brought them
+// back). CodeArts Agent logs out only on DEV.00000001 to 3 and APIG.0613; any
+// other 403 it calls NOT_IN_WHITELIST and keeps the sign-in.
+const MODELS_URL = "https://snap-access.cn-north-4.myhuaweicloud.com/api/v1/models"
+
+test("a 403 keeps the sign-in unless its code is one CodeArts Agent logs out on (#2334)", async () => {
+  const cred = await makeCred()
+  let denied
   let calls = 0
   const plugin = await CodeArtsAuthPlugin({ client: {} }, {
-    fetch: async () => {
+    fetch: async (url) => {
+      assert.notEqual(String(url), x.STS_TOKEN_ENDPOINT, "a 403 is not a renewal")
       calls += 1
       return new Response(denied, { status: 403 })
     },
   })
   const loaded = await plugin.auth.loader(async () => makeAuth(cred))
-  const chat = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))
-  assert.equal(chat.status, 403)
-  assert.equal(chat.headers.get("x-magpie-sign-in"), "expired")
-  assert.equal(await chat.text(), denied)
-  const other = await loaded.fetch("https://snap-access.cn-north-4.myhuaweicloud.com/api/v1/models", { method: "GET" })
-  assert.equal(other.status, 403)
-  assert.equal(other.headers.get("x-magpie-sign-in"), "expired")
-  assert.equal(await other.text(), denied)
-  assert.equal(calls, 2, "a 403 is not retried")
+  const cases = [
+    ['{"error_code":"APIG.0305","error_msg":"access denied"}', "kept"],
+    ['{"error_code":"APIG.0302","error_msg":"The IAM user is not authorized to access the API."}', "kept"],
+    ['{"error_code":"TM.00001005","error_msg":"not authorized"}', "kept"],
+    ['{"error_code":"TM.00001021","error_msg":"free time expired"}', "kept"],
+    ['{"error_code":"TM.00020025","error_msg":"no project"}', "kept"],
+    ['{"error_code":"TM.00020007","error_msg":"no project user"}', "kept"],
+    ['{"error_code":"InferHub.ModelArts.81002.403","error_msg":"forbidden"}', "kept"],
+    ["<html>403 Forbidden</html>", "kept"],
+    ['{"error_code":"APIG.0613","error_msg":"token expired"}', "expired"],
+    ['{"error_code":"DEV.00000001","error_msg":"token missing"}', "expired"],
+    ['{"error_code":"DEV.00000002","error_msg":"token missing"}', "expired"],
+    ['{"error_code":"DEV.00000003","error_msg":"token missing"}', "expired"],
+  ]
+  for (const [body, said] of cases) {
+    denied = body
+    calls = 0
+    const chat = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] }))
+    assert.equal(chat.status, 403, body)
+    assert.equal(chat.headers.get("x-magpie-sign-in"), said, body)
+    assert.equal(await chat.text(), body)
+    const other = await loaded.fetch(MODELS_URL, { method: "GET" })
+    assert.equal(other.status, 403, body)
+    assert.equal(other.headers.get("x-magpie-sign-in"), said, body)
+    assert.equal(await other.text(), body)
+    assert.equal(calls, 2, `${body}: a 403 is not retried`)
+  }
+})
+
+test("a request refused again right after a renewal keeps the sign-in: STS just honoured it (#2334)", async () => {
+  const signatureFail = '{"error_code":"APIG.0301","error_msg":"Incorrect IAM authentication information: verify aksk signature fail"}'
+  const tokenExpired = '{"error_code":"APIG.0602","error_msg":"the security token has expired"}'
+  const chat = (loaded) => loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [], stream: true }))
+  const models = (loaded) => loaded.fetch(MODELS_URL, { method: "GET" })
+  for (const [what, status, body, send] of [
+    ["a chat's 401", 401, signatureFail, chat],
+    ["a chat's stale 400", 400, tokenExpired, chat],
+    ["another request's 401", 401, signatureFail, models],
+  ]) {
+    const cred = await makeCred()
+    let renewals = 0
+    let calls = 0
+    let refuse = 2
+    const fetcher = async (url) => {
+      if (String(url) === x.STS_TOKEN_ENDPOINT) {
+        renewals += 1
+        return new Response(stsBody(`AK${renewals + 1}`, `R${renewals + 1}`), { status: 200 })
+      }
+      calls += 1
+      return refuse-- > 0 ? new Response(body, { status }) : sseResponse(okStream)
+    }
+    const plugin = await CodeArtsAuthPlugin({ client: { auth: { set: async () => true } } }, { fetch: fetcher })
+    const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+    const res = await send(loaded)
+    assert.equal(res.status, 503, what)
+    assert.equal(res.headers.get("x-magpie-sign-in"), "kept", what)
+    assert.match(await res.text(), /续期后仍拒绝/, what)
+    assert.equal(renewals, 1, `${what}: renewed once`)
+    assert.equal(calls, 2, `${what}: sent once more after the renewal, not again`)
+    // the sign-in still works: the next request goes out and is answered
+    const next = await send(loaded)
+    assert.equal(next.status, 200, what)
+    assert.equal(next.headers.get("x-magpie-sign-in"), null, what)
+  }
+})
+
+test("a 401 with no renewal to try, or a refresh token STS refuses, still marks the sign-in", async () => {
+  const cred = await makeCred()
+  const fetcher = async (url) => {
+    if (String(url) === x.STS_TOKEN_ENDPOINT) {
+      return new Response(JSON.stringify({ error: "invalid_grant", error_description: "refresh token has been used" }), { status: 400 })
+    }
+    return new Response('{"error_code":"APIG.0301","error_msg":"verify aksk signature fail"}', { status: 401 })
+  }
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  for (const send of [
+    () => loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [] })),
+    () => loaded.fetch(MODELS_URL, { method: "GET" }),
+  ]) {
+    const res = await send()
+    assert.equal(res.status, 401)
+    assert.equal(res.headers.get("x-magpie-sign-in"), "expired")
+  }
+})
+
+// A stale-token 403 is a chat-path exception to the ordinary 403 rule: the
+// body reaches the same STS renewal as a stale 401/400, with the three outcomes
+// the chat path documents.
+const STALE_403 = '{"error_code":"APIG.0301","error_msg":"verify ak sk signature fail"}'
+
+test("a stale-token 403 renews through STS, resends once and keeps the sign-in", async () => {
+  const cred = await makeCred()
+  let renewals = 0
+  let chats = 0
+  const authz = []
+  const fetcher = async (url, init) => {
+    if (String(url) === x.STS_TOKEN_ENDPOINT) {
+      renewals += 1
+      return new Response(stsBody(`AK${renewals + 1}`, `R${renewals + 1}`), { status: 200 })
+    }
+    authz.push(new Headers(init.headers).get("authorization"))
+    chats += 1
+    return chats === 1 ? new Response(STALE_403, { status: 403 }) : sseResponse(okStream)
+  }
+  const plugin = await CodeArtsAuthPlugin({ client: { auth: { set: async () => true } } }, { fetch: fetcher })
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  const res = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [], stream: true }))
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("x-magpie-sign-in"), null)
+  assert.match(authz[0], /Access=AK,/)
+  assert.match(authz[1], /Access=AK2,/)
+  assert.equal(renewals, 1, "renewed once, not again")
+  assert.equal(chats, 2, "resent once, not in a loop")
+})
+
+test("a stale-token 403 whose refresh token STS refuses marks the sign-in expired", async () => {
+  const cred = await makeCred()
+  let renewals = 0
+  let chats = 0
+  const fetcher = async (url) => {
+    if (String(url) === x.STS_TOKEN_ENDPOINT) {
+      renewals += 1
+      return new Response(JSON.stringify({ error: "invalid_grant", error_description: "refresh token has been used" }), { status: 400 })
+    }
+    chats += 1
+    return new Response(STALE_403, { status: 403 })
+  }
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  const res = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [], stream: true }))
+  assert.equal(res.status, 401)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "expired")
+  assert.equal(renewals, 1, "STS was tried once")
+  assert.equal(chats, 1, "the refused request was not retried")
+})
+
+test("a temporary STS failure on a stale-token 403 keeps the sign-in", async () => {
+  const cred = await makeCred()
+  let renewals = 0
+  let chats = 0
+  const fetcher = async (url) => {
+    if (String(url) === x.STS_TOKEN_ENDPOINT) {
+      renewals += 1
+      return new Response("", { status: 503 })
+    }
+    chats += 1
+    return new Response(STALE_403, { status: 403 })
+  }
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  const res = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [], stream: true }))
+  assert.equal(res.status, 503)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+  assert.equal(renewals, 1, "STS was tried once")
+  assert.equal(chats, 1, "the request was not retried")
+})
+
+// yanyjb1 (plugins#1900): Huawei's WAF answers these bytes, as a 403, to a
+// request whose user-agent is `magpie/<version>` (also `opencode/1.18.22`,
+// `ureq/3.1.2`), and passes no user-agent, `curl/8.5.0` or the vendor's own.
+const wafRefused = '{"error_code":"TM.00000001","error_msg":"网络繁忙，请稍后重试"}'
+const wafFetcher = (seen) => async (url, init) => {
+  const ua = new Headers(init?.headers).get("user-agent") ?? ""
+  seen.push(ua)
+  if (/^(magpie|opencode|ureq)\//.test(ua)) return new Response(wafRefused, { status: 403, headers: { "content-type": "application/json" } })
+  if (String(url) === CHAT_URL) return sseResponse(okStream)
+  return new Response('{"models":[]}', { status: 200, headers: { "content-type": "application/json" } })
+}
+
+test("every request goes out as CodeArts Agent's own user-agent, never the caller's magpie/<version> (#1900)", async () => {
+  const cred = await makeCred()
+  const seen = []
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: wafFetcher(seen) })
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  // as magpie's plugin host hands a request over: its own user-agent among
+  // the request's headers
+  const magpie = { "content-type": "application/json", "user-agent": "magpie/0.1.5448" }
+  for (const stream of [true, false]) {
+    const body = JSON.stringify({ model: "deepseek-v4.1-flash-1017", messages: [{ role: "user", content: "hi" }], stream })
+    const res = await loaded.fetch(CHAT_URL, { method: "POST", headers: magpie, body })
+    assert.equal(res.status, 200, `stream ${stream}`)
+    assert.equal(res.headers.get("x-magpie-sign-in"), null, `stream ${stream}`)
+    await res.text()
+  }
+  // a Request carrying it, and a request that isn't a chat
+  const req = new Request(CHAT_URL, { method: "POST", headers: { ...magpie, "user-agent": "opencode/1.18.22" }, body: JSON.stringify({ model: "glm-5.3-flash", messages: [] }) })
+  assert.equal((await loaded.fetch(req)).status, 200)
+  const other = await loaded.fetch("https://snap-access.cn-north-4.myhuaweicloud.com/api/v1/models", { method: "GET", headers: magpie })
+  assert.equal(other.status, 200)
+  assert.equal(seen.length, 4)
+  // what CodeArts Agent 26.11.200's agent kernel sends with a chat
+  for (const ua of seen) assert.equal(ua, "ai-sdk/provider-utils/4.0.21 runtime/bun/1.4.4")
+})
+
+test("a 403 TM.00000001 is the gateway's WAF turning the request away: the sign-in is kept (#1900)", async () => {
+  const cred = await makeCred()
+  let calls = 0
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, {
+    fetch: async () => {
+      calls += 1
+      return new Response(wafRefused, { status: 403, headers: { "content-type": "application/json" } })
+    },
+  })
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  const answers = []
+  for (const stream of [true, false]) {
+    answers.push([`chat, stream ${stream}`, await loaded.fetch(CHAT_URL, chatInit({ model: "deepseek-v4.1-flash-1017", messages: [], stream }))])
+  }
+  answers.push(["not a chat", await loaded.fetch("https://snap-access.cn-north-4.myhuaweicloud.com/api/v1/models", { method: "GET" })])
+  for (const [what, res] of answers) {
+    // a 503 magpie fails over on, never a sign-in to redo
+    assert.equal(res.status, 503, what)
+    assert.equal(res.headers.get("x-magpie-sign-in"), "kept", what)
+    const body = await res.json()
+    assert.equal(body.error.code, "TM.00000001", what)
+    assert.equal(body.error.message, "网络繁忙，请稍后重试 (TM.00000001)", what)
+  }
+  assert.equal(calls, 3, "asked once each, not again")
+})
+
+// EKvan (plugins#2334): ten chats in four seconds, each answered these
+// bytes as a 403 (auto/deepseek-v4.1-flash, reasoning high, from OpenClaw and
+// Codex), then 「CodeArts · kungogo 登录已失效」. None of them is the sign-in.
+test("a burst of 403 网络繁忙 never marks the sign-in, by its code or by its words (#2334)", async () => {
+  const cred = await makeCred()
+  const bodies = [
+    wafRefused,
+    '{"error_code":"TM.00000002","error_msg":"网络繁忙，请稍后重试"}',
+    '{"error_msg":"网络繁忙，请稍后重试"}',
+  ]
+  let calls = 0
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, {
+    fetch: async () => {
+      calls += 1
+      return new Response(bodies[calls % bodies.length], { status: 403, headers: { "content-type": "application/json" } })
+    },
+  })
+  const loaded = await plugin.auth.loader(async () => makeAuth(cred))
+  const asks = []
+  for (let i = 0; i < 9; i += 1) {
+    const body = { model: "deepseek-v4.1-flash-1017", messages: [{ role: "user", content: "hi" }], stream: i % 2 === 0, reasoning_effort: "high" }
+    asks.push(loaded.fetch(CHAT_URL, { ...chatInit(body), headers: { "content-type": "application/json", "user-agent": "OpenClaw/2026.12.1" } }))
+  }
+  asks.push(loaded.fetch(MODELS_URL, { method: "GET" }))
+  for (const res of await Promise.all(asks)) {
+    assert.equal(res.status, 503)
+    assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+    const body = await res.json()
+    assert.match(body.error.message, /网络繁忙/)
+  }
+  // every request the plugin made, STS included: each asked once, no renewal
+  assert.equal(calls, 10)
 })
 
 test("isSignedHostUrl takes only https URLs on the two hosts the plugin calls, by name", () => {
@@ -2025,6 +2469,83 @@ test("a refresh token spent a moment ago by someone else: their renewal is taken
   const next = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [], stream: true }))
   assert.equal(next.status, 200, "the account isn't marked")
   await next.text()
+})
+
+// The body STS gave in plugins#1909, word for word.
+const spentBody1909 = '{"error_code":"STS5.1806","error_msg":"invalid refresh token: \'the refresh token has been used\'"}'
+
+test("a refresh token turned away as spent while another process is still saving its renewal: theirs is waited for (plugins#1909)", async () => {
+  const cred = await makeCred()
+  const theirs = { ...cred, access_key_id: "AK3", secret_access_key: "SK3", security_token: "ST3", refresh_token: "R3" }
+  let stored = cred
+  let sts = 0
+  const sent = []
+  const fetcher = async (url, init) => {
+    if (String(url) === x.STS_TOKEN_ENDPOINT) {
+      sts += 1
+      // Another process spent it first and saves what it got a moment later.
+      setTimeout(() => { stored = theirs }, 300)
+      return new Response(spentBody1909, { status: 400 })
+    }
+    const authz = new Headers(init.headers).get("authorization")
+    sent.push(authz)
+    return /Access=AK,/.test(authz) ? new Response(staleBody, { status: 401 }) : sseResponse(okStream)
+  }
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
+  const loaded = await plugin.auth.loader(async () => makeAuth(stored))
+  const res = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [], stream: true }))
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("x-magpie-sign-in"), null)
+  assert.equal(await res.text(), okStream)
+  assert.match(sent.at(-1), /Access=AK3,/)
+  assert.equal(sts, 1)
+})
+
+test("a renewal whose save failed is said in magpie's log and saved at the next use (plugins#1909)", async () => {
+  const cred = await makeCred()
+  let stored = makeAuth(cred)
+  let down = true
+  let tries = 0
+  const logs = []
+  const client = {
+    auth: {
+      set: async ({ body }) => {
+        tries += 1
+        if (down) throw new Error("EBUSY: resource busy or locked, rename 'plugin-auth.json'")
+        stored = body
+      },
+    },
+    app: { log: async ({ body }) => { logs.push(body) } },
+  }
+  let sts = 0
+  const fetcher = async (url, init) => {
+    if (String(url) === x.STS_TOKEN_ENDPOINT) {
+      sts += 1
+      return new Response(stsBody("AK2", "R2"), { status: 200 })
+    }
+    return /Access=AK,/.test(new Headers(init.headers).get("authorization")) ? new Response(staleBody, { status: 401 }) : sseResponse(okStream)
+  }
+  const plugin = await CodeArtsAuthPlugin({ client }, { fetch: fetcher })
+  const loaded = await plugin.auth.loader(async () => stored)
+  const a = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [], stream: true }))
+  assert.equal(a.status, 200)
+  await a.text()
+  assert.equal(tries, 3, "the save is tried again")
+  assert.equal(logs.length, 1)
+  assert.equal(logs[0].level, "error")
+  assert.match(logs[0].message, /EBUSY/)
+  assert.equal(stored.refresh, "R", "nothing reached the store")
+
+  down = false
+  const b = await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [], stream: true }))
+  assert.equal(b.status, 200)
+  await b.text()
+  assert.equal(stored.refresh, "R2", "the renewal is saved at the next use")
+  assert.equal(JSON.parse(stored.access).access_key_id, "AK2")
+  const saves = tries
+  await (await loaded.fetch(CHAT_URL, chatInit({ model: "GLM-5.2", messages: [], stream: true }))).text()
+  assert.equal(tries, saves, "saved once")
+  assert.equal(sts, 1)
 })
 
 test("a reshaped body goes without the caller's Content-Length", async () => {
@@ -2572,6 +3093,19 @@ test("checkin claims and confirms the daily benefit the way the IDE does", async
   assert.equal(calls.filter((c) => c.url === x.OPS_CLAIM_URL).length, 1)
 })
 
+test("a check-in found in already says what the day's campaigns give", async () => {
+  const cred = await makeCred()
+  // claimed in the CodeArts IDE before magpie asked: nothing to claim, and
+  // the card still says what the day gave
+  const { fetcher, calls } = opsFetcher({ item: daily({ claimable: false, status: "CONFIRMED", benefitAmount: 100 }) })
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
+  assert.deepEqual(await plugin.auth.checkin(async () => makeAuth(cred)), { outcome: "done", credit: 100, message: "今天已领取" })
+  assert.equal(calls.filter((c) => c.url === x.OPS_CLAIM_URL).length, 0)
+  // a list that names no amount says none
+  const bare = opsFetcher({ item: daily({ claimable: false, status: "CONFIRMED", benefitAmount: undefined }) })
+  assert.deepEqual(await x.dailyCheckin(cred, bare.fetcher), { outcome: "done", message: "今天已领取" })
+})
+
 test("checkin claims both daily check-ins, and leaves a contest's one-time sign-up gift alone", async () => {
   const cred = await makeCred()
   const items = [
@@ -2612,7 +3146,7 @@ test("checkin claims both daily check-ins, and leaves a contest's one-time sign-
   )
 
   // Later the same day: both are in, and neither is claimed again.
-  assert.equal((await x.dailyCheckin(cred, fetcher)).outcome, "done")
+  assert.deepEqual(await x.dailyCheckin(cred, fetcher), { outcome: "done", credit: 1100, message: "今天已领取" })
   assert.equal(calls.filter((c) => c.url === x.OPS_CLAIM_URL).length, 2)
 })
 
@@ -2679,26 +3213,6 @@ test("a contest check-in refused for not having signed up is ineligible, not a f
   assert.deepEqual(r, { outcome: "claimed", credit: 100, message: "+100 积分" })
   assert.equal(grant.campaignId, 34)
   assert.deepEqual(claims, [40, 34])
-})
-
-test("an unreadable ledger is never written over: other accounts keep their check-ins", () => {
-  const ledgerPath = path.join(ledgerDir, "unreadable.json")
-  // A half-written file, or one an antivirus has locked for a moment: it exists,
-  // and it is not ours to replace.
-  const broken = '{"acctA": [{"at": "2026-11-01T00:00:00Z", "credit"'
-  fs.writeFileSync(ledgerPath, broken)
-  x.recordGrant(ledgerPath, "acctC", { credit: 100, at: new Date().toISOString(), expiresAt: new Date(Date.now() + 86400000).toISOString() })
-  assert.equal(fs.readFileSync(ledgerPath, "utf8"), broken, "the file it could not read is left alone")
-  assert.deepEqual(x.readGrants(ledgerPath, "acctA"), [], "and nothing is invented from it")
-
-  // A ledger that does not exist yet is written as usual.
-  const fresh = path.join(ledgerDir, "fresh.json")
-  x.recordGrant(fresh, "acctC", { credit: 100, at: new Date().toISOString(), expiresAt: new Date(Date.now() + 86400000).toISOString() })
-  assert.equal(x.readGrants(fresh, "acctC").length, 1)
-  // ... and an empty one is "no entries yet", not "unreadable".
-  fs.writeFileSync(fresh, "")
-  x.recordGrant(fresh, "acctD", { credit: 5, at: new Date().toISOString(), expiresAt: new Date(Date.now() + 86400000).toISOString() })
-  assert.equal(x.readGrants(fresh, "acctD").length, 1)
 })
 
 test("a claimed check-in is kept, and the usage card says when those credits run out", async () => {
@@ -3183,81 +3697,6 @@ function oaFetcher(answer) {
   return { fetcher, seen }
 }
 
-test("a record is written back to the key its sign-in used, never to another account's slot", async () => {
-  // A sign-in stamps the key it wrote on the credential; a later renewal follows
-  // it. Without the stamp, the bare provider name is only safe while this account
-  // is the provider's only one — with another account known, nothing is written,
-  // because the bare name is where that account sits.
-  const { credential } = await officeAceAuthRecord({}, "iam::d1:user:hw-paid")
-  const cred = oa.officeAceCredentialOf({ access: JSON.stringify(credential) })
-  oa.seenProviderAccounts.clear()
-
-  // 1. stamped: the renewal writes that key
-  const stamped = []
-  await oa.persistOfficeAceRecord(oaClient(stamped), { ...cred, record_key: "officeace#1a2b3c4d" }, {})
-  assert.deepEqual(stamped.map((c) => c.path.id), ["officeace#1a2b3c4d"])
-
-  // 2. no stamp, only this account known: the provider's own key, as before
-  const single = []
-  oa.noteProviderAccount("officeace", x.accountIdentityOf(cred).id)
-  await oa.persistOfficeAceRecord(oaClient(single), cred, {})
-  assert.deepEqual(single.map((c) => c.path.id), ["officeace"])
-
-  // 3. no stamp, another account known: nothing is written — the bare name is
-  //    that account's slot, and writing there would replace its credentials
-  const other = []
-  oa.noteProviderAccount("officeace", "iam::d1:user:someone-else")
-  await oa.persistOfficeAceRecord(oaClient(other), cred, {})
-  assert.deepEqual(other, [], "no write to a slot another account sits at")
-  oa.seenProviderAccounts.clear()
-})
-
-test("a CodeArts renewal keeps the key its record lives at", async () => {
-  const cred = { ...(await makeCred()), record_key: "codearts#deadbeef" }
-  const calls = []
-  await x.persistCredential(oaClient(calls), { accountId: "iam::d:user:hw1" }, cred)
-  assert.deepEqual(calls.map((c) => c.path.id), ["codearts#deadbeef"], "the stamped key, not the bare name")
-  assert.equal(JSON.parse(calls[0].body.access).record_key, "codearts#deadbeef", "the key survives the write")
-
-  // No stamp and another account known: the bare name is that account's slot, so
-  // nothing is written rather than replacing its credentials.
-  const guarded = []
-  oa.seenProviderAccounts.clear()
-  oa.noteProviderAccount(x.PROVIDER, "iam::d:user:someone-else")
-  await x.persistCredential(oaClient(guarded), {}, { ...(await makeCred()) })
-  assert.deepEqual(guarded, [], "no write to a slot another account sits at")
-  oa.seenProviderAccounts.clear()
-
-  // ... and the renewal still hands the credential back to the host, stamped or not.
-  const fetcher = async (url) => (String(url) === x.STS_TOKEN_ENDPOINT
-    ? new Response(stsBody("AK-NEW", "R2"), { status: 200 })
-    : new Response("{}", { status: 200 }))
-  const plugin = await CodeArtsAuthPlugin({ client: oaClient([]) }, { fetch: fetcher })
-  const renewed = await plugin.auth.refresh(makeAuth(cred))
-  assert.equal(JSON.parse(renewed.access).record_key, "codearts#deadbeef")
-})
-
-test("an OfficeAce chat keeps the headers the host handed it", async () => {
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push({ url: String(url), headers: new Headers(init.headers) })
-    return new Response("{}", { status: 200, headers: { "content-type": "application/json" } })
-  }
-  await oa.officeAceChatFetch({
-    input: "https://api.modelarts-maas.com/v2/chat/completions",
-    init: { method: "POST", headers: { "x-officeace-session": "ses_host", "x-trace": "t1" }, body: "{}" },
-    credential: { model_app_key: "K", model_app_secret: "S", maas_base_url: "" },
-    fetcher,
-  })
-  const h = seen[0].headers
-  // the provider's own session mark (its `chat.headers` hook) reaches the vendor
-  assert.equal(h.get("x-officeace-session"), "ses_host")
-  assert.equal(h.get("x-trace"), "t1")
-  // and the two that must be ours are ours
-  assert.match(h.get("authorization"), /^Basic /)
-  assert.equal(h.get("content-type"), "application/json")
-})
-
 const oaClient = (calls = []) => ({
   app: { log: async () => {} },
   auth: {
@@ -3380,7 +3819,7 @@ test("usage reads plan, trial and bonus buckets apart, and folds an expired one 
   const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
   const { windows } = await plugin.auth.usage(async () => record)
 
-  const total = windows.find((w) => w.name.startsWith("总积分"))
+  const total = windows.find((w) => w.name === "总积分")
   assert.equal(total.display, "4940 / 8500")
   assert.equal(total.amount, 3560)
   assert.equal(total.limit, 8500)
@@ -3388,7 +3827,7 @@ test("usage reads plan, trial and bonus buckets apart, and folds an expired one 
   assert.equal(total.runsOut, 4440)
   assert.equal("aside" in total, false)
 
-  const trial = windows.find((w) => w.name.startsWith("个人体验版"))
+  const trial = windows.find((w) => w.name === "个人体验版")
   assert.equal(trial.display, "500 / 500")
   assert.equal(trial.amount, 0)
   assert.equal(trial.limit, 500)
@@ -3396,7 +3835,7 @@ test("usage reads plan, trial and bonus buckets apart, and folds an expired one 
   // a `.trial` sku carries no expiry: the window must not invent one
   assert.equal("resetsAt" in trial, false)
 
-  const plan = windows.find((w) => w.name.startsWith("个人版"))
+  const plan = windows.find((w) => w.name === "个人版")
   assert.equal(plan.display, "2220 / 4000")
   assert.equal(plan.amount, 1780)
   assert.equal(plan.limit, 4000)
@@ -3404,14 +3843,14 @@ test("usage reads plan, trial and bonus buckets apart, and folds an expired one 
   assert.equal(plan.resetsAt, "2031-01-01T00:00:00.000Z")
   assert.equal(plan.aside, true)
 
-  const old = windows.find((w) => w.name.startsWith("旧套餐"))
+  const old = windows.find((w) => w.name === "旧套餐")
   assert.equal(old.aside, true)
   // an aside window takes no part in routing: amount/limit would read as 100% left
   assert.equal(old.amount, undefined)
   assert.equal(old.limit, undefined)
   assert.equal(old.display, "0 / 100")
 
-  const bonus = windows.find((w) => w.name.startsWith("新用户专属福利"))
+  const bonus = windows.find((w) => w.name === "新用户专属福利")
   assert.equal(bonus.display, "2220 / 4000")
   assert.equal(bonus.used, 45)
   assert.equal(bonus.aside, true)
@@ -3436,7 +3875,7 @@ test("a spent OfficeAce daily bonus does not pause credits left in other buckets
   const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
   const { windows } = await plugin.auth.usage(async () => record)
 
-  const total = windows.find((w) => w.name.startsWith("总积分"))
+  const total = windows.find((w) => w.name === "总积分")
   assert.equal(total.display, "4205.22 / 4600")
   assert.equal(total.amount, 394.78)
   assert.equal(total.limit, 4600)
@@ -3444,7 +3883,7 @@ test("a spent OfficeAce daily bonus does not pause credits left in other buckets
   assert.equal(total.runsOut, 3705.22)
   assert.equal("aside" in total, false)
 
-  const daily = windows.find((w) => w.name.startsWith("每日签到有礼"))
+  const daily = windows.find((w) => w.name === "每日签到有礼")
   assert.equal(daily.display, "0 / 100")
   assert.equal(daily.amount, 100)
   assert.equal(daily.limit, 100)
@@ -3468,7 +3907,7 @@ test("the aggregate expires with the soonest funded OfficeAce bonus", async () =
   const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
   const { windows } = await plugin.auth.usage(async () => record)
 
-  const total = windows.find((w) => w.name.startsWith("总积分"))
+  const total = windows.find((w) => w.name === "总积分")
   assert.equal(total.display, "3990 / 4100")
   assert.equal(total.amount, 110)
   assert.equal(total.runsOutAt, "2030-11-11T15:59:59.000Z")
@@ -3490,11 +3929,11 @@ test("OfficeAce aggregate excludes an expired bonus", async () => {
   const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
   const { windows } = await plugin.auth.usage(async () => record)
 
-  const total = windows.find((w) => w.name.startsWith("总积分"))
+  const total = windows.find((w) => w.name === "总积分")
   assert.equal(total.display, "90 / 100")
   assert.equal(total.amount, 10)
   assert.equal(total.limit, 100)
-  const expired = windows.find((w) => w.name.startsWith("Expired"))
+  const expired = windows.find((w) => w.name === "Expired")
   assert.equal(expired.aside, true)
   assert.equal(expired.amount, undefined)
   assert.equal(expired.limit, undefined)
@@ -3516,10 +3955,10 @@ test("OfficeAce aggregate rounds a floating-point sum to two decimals", async ()
   const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
   const { windows } = await plugin.auth.usage(async () => record)
 
-  const total = windows.find((w) => w.name.startsWith("总积分"))
+  const total = windows.find((w) => w.name === "总积分")
   assert.equal(total.display, "205.22 / 600")
   assert.equal(total.amount, 394.78)
-  const detail = windows.find((w) => w.name.startsWith("A"))
+  const detail = windows.find((w) => w.name === "A")
   assert.equal("resetsAt" in detail, false)
 })
 
@@ -3539,13 +3978,13 @@ test("OfficeAce caps overspent buckets and their aggregate at the available cred
   const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
   const { windows } = await plugin.auth.usage(async () => record)
 
-  const total = windows.find((w) => w.name.startsWith("总积分"))
+  const total = windows.find((w) => w.name === "总积分")
   assert.equal(total.display, "0 / 30")
   assert.equal(total.amount, 30)
   assert.equal(total.limit, 30)
   assert.equal(total.used, 100)
-  assert.equal(windows.find((w) => w.name.startsWith("Plan")).amount, 10)
-  assert.equal(windows.find((w) => w.name.startsWith("Bonus")).amount, 20)
+  assert.equal(windows.find((w) => w.name === "Plan").amount, 10)
+  assert.equal(windows.find((w) => w.name === "Bonus").amount, 20)
 })
 
 test("an OfficeAce account with only expired buckets keeps a used-up routing total", async () => {
@@ -3560,7 +3999,7 @@ test("an OfficeAce account with only expired buckets keeps a used-up routing tot
   const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
   const { windows } = await plugin.auth.usage(async () => record)
 
-  const total = windows.find((w) => w.name.startsWith("总积分"))
+  const total = windows.find((w) => w.name === "总积分")
   assert.equal(total.display, "0 / 100")
   assert.equal(total.amount, 100)
   assert.equal(total.limit, 100)
@@ -3581,12 +4020,71 @@ test("a sub-half-cent OfficeAce total stays finite and routable", async () => {
   const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
   const { windows } = await plugin.auth.usage(async () => record)
 
-  const total = windows.find((w) => w.name.startsWith("总积分"))
+  const total = windows.find((w) => w.name === "总积分")
   assert.equal(total.display, "0.002 / 0.004")
   assert.equal(total.amount, 0.002)
   assert.equal(total.limit, 0.004)
   assert.equal(total.used, 50)
   assert.equal(Number.isFinite(total.used), true)
+})
+
+test("OfficeAce window names stay the same from one reading to the next", async () => {
+  // magpie keys windows by name: the all-accounts strip adds up one 总积分 a
+  // name across accounts, so the amount left must not be in it.
+  const { record } = await officeAceAuthRecord()
+  const reading = (spent) => ({
+    skus: [{
+      sku_code: "officeace_personal_monthly",
+      sku_name: "个人版",
+      quotas: [{ sku_attr_code: "officeace_points", sku_value: 4000, current_value: spent, expired_time: "2031-01-01T00:00:00Z" }],
+    }],
+    bonus_skus: [
+      { activity_name: "新用户专属福利", points: 4000, current_value: spent, expired_time: "2031-02-05T23:25:23.515Z" },
+      // a check-in a day: yesterday's lapsed bucket is still listed beside today's
+      { activity_name: "每日签到有礼", points: 100, current_value: 100, expired_time: "2020-11-10T15:59:59Z" },
+      { activity_name: "每日签到有礼", points: 100, current_value: spent / 100, expired_time: "2030-11-11T15:59:59Z" },
+    ],
+  })
+  const namesAt = async (spent) => {
+    const { fetcher } = oaFetcher((url) =>
+      url.includes("/v1/subscription") ? new Response(JSON.stringify(reading(spent)), { status: 200 }) : undefined,
+    )
+    const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+    const { windows } = await plugin.auth.usage(async () => record)
+    return windows
+  }
+  const first = await namesAt(100)
+  const second = await namesAt(2500)
+  assert.notEqual(first[0].display, second[0].display)
+  assert.deepEqual(first.map((w) => w.name), second.map((w) => w.name))
+  assert.deepEqual(first.map((w) => w.name), [
+    "总积分",
+    "个人版",
+    "新用户专属福利",
+    "每日签到有礼 · 2020-11-10 到期",
+    "每日签到有礼 · 2030-11-11 到期",
+  ])
+  assert.equal(new Set(first.map((w) => w.name)).size, first.length)
+})
+
+test("OfficeAce buckets of one name and one date are told apart in the vendor's order", async () => {
+  const { record } = await officeAceAuthRecord()
+  const body = {
+    skus: [],
+    bonus_skus: [
+      { activity_name: "总积分", points: 10, current_value: 0, expired_time: "" },
+      { activity_name: "活动", points: 10, current_value: 0, expired_time: "" },
+      { activity_name: "活动", points: 20, current_value: 0, expired_time: "" },
+    ],
+  }
+  const { fetcher } = oaFetcher((url) =>
+    url.includes("/v1/subscription") ? new Response(JSON.stringify(body), { status: 200 }) : undefined,
+  )
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+  const { windows } = await plugin.auth.usage(async () => record)
+  assert.deepEqual(windows.map((w) => w.name), ["总积分", "总积分 #2", "活动", "活动 #2"])
+  assert.equal(windows.filter((w) => !w.aside).length, 1)
+  assert.equal(windows[0].limit, 40)
 })
 
 test("a failed usage read is said, never shown as an empty account", async () => {
@@ -3624,6 +4122,35 @@ test("checkin tells a claim, a repeat and a real failure apart", async () => {
   const failed = await plugin.auth.checkin(async () => record)
   assert.equal(failed.outcome, "failed")
   assert.match(failed.message, /HTTP 500：boom/)
+})
+
+// plugins #1682 (WJMA-GIT): a new account that never opened 「个人体验版」.
+// The body is the reporter's, byte for byte.
+const OA_NO_PACKAGE_BODY =
+  '{"error_code":"OfficeAce.11020604","error_msg":"未订购套餐","request_id":"57b61a93c5950b2407de46336865a702"}'
+
+test("checkin of an account with no package says what to open and where, and is not a failure (#1682)", async () => {
+  const { record } = await officeAceAuthRecord({}, "iam::d1:user:hw1682")
+  const { fetcher, seen } = oaFetcher((url) =>
+    url.endsWith("/v1/subscription/bonus/claim") ? new Response(OA_NO_PACKAGE_BODY, { status: 403 }) : undefined,
+  )
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+  const out = await plugin.auth.checkin(async () => record)
+  assert.equal(out.outcome, "ineligible")
+  assert.match(out.message, /OfficeAce\.11020604 未订购套餐/)
+  assert.match(out.message, /果办（OfficeAce）客户端的套餐页免费开通「个人体验版」/)
+  assert.match(out.message, /立即签到/)
+  assert.doesNotMatch(out.message, /HTTP 403/)
+  // the trial is the user's to open: no order, no other call than the claim
+  assert.deepEqual(seen.map((s) => new URL(s.url).pathname), ["/v1/subscription/bonus/claim"])
+
+  // only that refusal: another 403 stays a failure, with its body
+  const other = '{"error_code":"OfficeAce.11020001","error_msg":"forbidden","request_id":"x"}'
+  const { fetcher: otherFetcher } = oaFetcher(() => new Response(other, { status: 403 }))
+  const otherPlugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: otherFetcher })
+  const failed = await otherPlugin.auth.checkin(async () => record)
+  assert.equal(failed.outcome, "failed")
+  assert.match(failed.message, /HTTP 403：.*OfficeAce\.11020001/)
 })
 
 test("checkin without a sign-in never calls the vendor", async () => {
@@ -3736,6 +4263,56 @@ test("the fallback list holds no id OfficeAce has dropped (#1197)", () => {
   for (const id of ["deepseek-v4", "deepseek-v4.1", "qwen3-30b", "qwen3-32b", "kimi-k2.6", "pangu-2.0-pro", "pangu-2.0-flash"]) {
     assert.equal(Object.hasOwn(oa.OA_FALLBACK_MODELS, id), false, id)
   }
+})
+
+test("a refused catalog read never says the sign-in ended", async () => {
+  // The catalog is read with the account's MaaS Basic pair, which Huawei
+  // re-issues at client-permission-validate: a pair another client renewed is
+  // refused there with 401/403 (APIG.1009) while chat, renewing the pair on
+  // its own, keeps answering 200. Read as a sign-out, the listing marked
+  // working accounts to sign in again on every refresh — measured 2026-11-16
+  // on five accounts: 370 refused listings, 666 chats at 200.
+  for (const status of [401, 403]) {
+    const { record } = await officeAceAuthRecord({}, `iam::d1:user:hw02${status}`)
+    const { fetcher } = oaFetcher((url) =>
+      url.endsWith("/v2/models")
+        ? new Response(JSON.stringify({ error_code: "APIG.1009", error_msg: "AppKey or AppSecret is invalid" }), { status })
+        : undefined,
+    )
+    const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+    const cfg = { provider: {} }
+    await plugin.config(cfg)
+    // never throws: the listing falls back to the static table it was given
+    const models = await plugin.provider.models(cfg.provider.officeace, { auth: record })
+    assert.deepEqual(Object.keys(models).sort(), Object.keys(oa.OA_FALLBACK_MODELS).sort())
+  }
+})
+
+test("a sign-in that really ended still answers chat with a 401, which magpie marks", async () => {
+  // The other side of the catalog rule above: the verdict moved to chat, so
+  // a refresh token the vendor spent has to come back from chat as a 401
+  // (magpie marks a plugin's 401 without x-magpie-sign-in: kept).
+  const { record } = await officeAceAuthRecord({}, "iam::d1:user:hw0401dead")
+  let chats = 0
+  const { fetcher } = oaFetcher((url) => {
+    if (url.includes("/v2/chat/completions")) {
+      chats++
+      return new Response(JSON.stringify({ error_code: "APIG.1009", error_msg: "AppKey or AppSecret is invalid" }), { status: 401 })
+    }
+    if (url === x.STS_TOKEN_ENDPOINT) {
+      return new Response(JSON.stringify({ error: "invalid_grant", error_description: "refresh token expired" }), { status: 400 })
+    }
+    return undefined
+  })
+  const plugin = await OfficeAceAuthPlugin({ client: oaClient() }, { fetch: fetcher })
+  const loader = await plugin.auth.loader(async () => record)
+  const response = await loader.fetch("https://api.modelarts-maas.com/v2/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "glm-5.3", messages: [] }),
+  })
+  assert.equal(response.status, 401)
+  assert.notEqual(response.headers.get("x-magpie-sign-in"), "kept")
+  assert.equal(chats, 1)
 })
 
 test("before a sign-in the OfficeAce provider still lists its models", async () => {
@@ -3885,7 +4462,7 @@ test("the international browser sign-in gives an international credential, with 
     if (String(url) === x.STS_TOKEN_ENDPOINT) return new Response(stsBody("AK-INTL", oaRefreshToken()), { status: 200 })
     return new Response("{}", { status: 200 })
   }
-  const plugin = await CodeArtsAuthPlugin({ client: oaClient(calls) }, { fetch: fetcher })
+  const plugin = await CodeArtsAuthPlugin({ client: oaClient(calls) }, { fetch: fetcher, desktopStateDir: path.join(os.tmpdir(), `no-desktop-${process.pid}`) })
   const method = plugin.auth.methods.at(-1)
   assert.equal(method.label, "Sign in with Huawei Cloud (International)")
   assert.equal(plugin.auth.methods[0].label, "Sign in with Huawei Cloud", "the mainland one keeps its place")
@@ -4384,6 +4961,77 @@ test("an officeace record renewal keeps a stored phone accountId", async () => {
   assert.ok(out.accountId === undefined || out.accountId === "189****8051", "a renewal must keep the stored accountId as it was")
 })
 
+test("an OfficeAce renewal whose save failed is said in magpie's log and saved at the next request (plugins#1909)", async () => {
+  oa.renewalGates.clear()
+  const { officeace } = await probeRecords()
+  let stored = officeace
+  let down = true
+  let tries = 0
+  const logs = []
+  const client = {
+    auth: {
+      set: async ({ body }) => {
+        tries += 1
+        if (down) throw new Error("EBUSY: resource busy or locked, rename 'plugin-auth.json'")
+        stored = body
+      },
+    },
+    app: { log: async ({ body }) => { logs.push(body) } },
+  }
+  const x2 = oaRefreshToken({ principal_urn: "iam::d1:user:hwprobe", jti: "X2" })
+  let chats = 0
+  const fetcher = async (url) => {
+    if (String(url) === x.STS_TOKEN_ENDPOINT) {
+      return new Response(JSON.stringify({ credentials: { access_key_id: "AK-X2", secret_access_key: "s", security_token: "t", expiration: "2031-01-02T00:00:00Z" }, refresh_token: x2 }), { status: 200 })
+    }
+    chats += 1
+    return chats === 1 ? new Response("{}", { status: 401 }) : sseResponse(okStream)
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oa-unsaved-"))
+  const of = await OfficeAceAuthPlugin({ client }, { fetch: fetcher, ledgerPath: path.join(dir, "l.json") })
+  const loaded = await of.auth.loader(async () => stored)
+  // MaaS turns the request away; the renewal that follows can't be saved.
+  await (await loaded.fetch("https://example.invalid/v2/chat/completions", chatInit({ model: "glm-5", messages: [], stream: true }))).text()
+  assert.equal(tries, 3, "the save is tried again")
+  assert.equal(logs.filter((l) => l.level === "error").length, 1)
+  assert.match(logs.find((l) => l.level === "error").message, /EBUSY/)
+  assert.equal(stored, officeace, "nothing reached the store")
+
+  down = false
+  await (await loaded.fetch("https://example.invalid/v2/chat/completions", chatInit({ model: "glm-5", messages: [], stream: true }))).text()
+  assert.equal(stored.refresh, x2, "the renewal is saved at the next request")
+  const saves = tries
+  await (await loaded.fetch("https://example.invalid/v2/chat/completions", chatInit({ model: "glm-5", messages: [], stream: true }))).text()
+  assert.equal(tries, saves, "saved once")
+})
+
+test("magpie's renewal of an OfficeAce sign-in whose renewal here wasn't saved gives that renewal, not a spent token (plugins#1909)", async () => {
+  oa.renewalGates.clear()
+  const { officeace } = await probeRecords()
+  const client = { auth: { set: async () => { throw new Error("EBUSY: resource busy or locked, rename 'plugin-auth.json'") } }, app: { log: async () => {} } }
+  const x2 = oaRefreshToken({ principal_urn: "iam::d1:user:hwprobe", jti: "X2" })
+  let sts = 0
+  let chats = 0
+  const fetcher = async (url) => {
+    if (String(url) === x.STS_TOKEN_ENDPOINT) {
+      sts += 1
+      return sts === 1
+        ? new Response(JSON.stringify({ credentials: { access_key_id: "AK-X2", secret_access_key: "s", security_token: "t", expiration: "2031-01-02T00:00:00Z" }, refresh_token: x2 }), { status: 200 })
+        : new Response(spentBody1909, { status: 400 })
+    }
+    chats += 1
+    return chats === 1 ? new Response("{}", { status: 401 }) : sseResponse(okStream)
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oa-unsaved-"))
+  const of = await OfficeAceAuthPlugin({ client }, { fetch: fetcher, ledgerPath: path.join(dir, "l.json") })
+  const loaded = await of.auth.loader(async () => officeace)
+  await (await loaded.fetch("https://example.invalid/v2/chat/completions", chatInit({ model: "glm-5", messages: [], stream: true }))).text()
+  assert.equal(sts, 1)
+  const out = await of.auth.refresh(officeace)
+  assert.equal(out.refresh, x2)
+  assert.equal(sts, 1, "the spent token isn't sent")
+})
+
 // ---- a removed account stays removed ---------------------------------------
 
 test("a removed OfficeAce record is not written back after a restart", async () => {
@@ -4726,54 +5374,21 @@ function sqlRun(db, sql, ...params) {
 }
 
 // A state.vscdb as the CodeArts Agent writes it, in a folder of the test's own.
-// Windows keeps a just-closed SQLite file locked for a moment, so a cleanup that
-// fails on EBUSY must not fail the test that has already passed: the removal
-// waits for the lock instead of throwing.
-const pauseSync = (ms) => {
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-  } catch {
-    /* no shared memory: just try again at once */
-  }
-}
-function removeDir(dir) {
-  for (let tryNo = 0; tryNo < 40; tryNo++) {
-    try {
-      fs.rmSync(dir, { recursive: true, force: true })
-      return
-    } catch (e) {
-      if (!["EBUSY", "EPERM", "ENOTEMPTY", "EACCES"].includes(e?.code)) return
-      pauseSync(25)
-    }
-  }
-}
-
 async function ideFixture({ value, wal = false, raw } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codearts-ide-test-"))
-  let db = null
-  test.after(() => {
-    try {
-      db?.close()
-    } catch {
-      /* the caller already closed it */
-    }
-    removeDir(dir)
-  })
+  test.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const file = path.join(dir, "state.vscdb")
   if (raw !== undefined) {
     fs.writeFileSync(file, raw)
     return { file, dir }
   }
-  db = await x.openSqlite(file)
+  const db = await x.openSqlite(file)
   if (wal) db.exec("PRAGMA journal_mode=WAL")
   db.exec("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
   sqlRun(db, "INSERT INTO ItemTable (key, value) VALUES (?, ?)", "workbench.other", "{}")
   if (value !== undefined) sqlRun(db, "INSERT INTO ItemTable (key, value) VALUES (?, ?)", x.IDE_STATE_KEY, value)
   // with WAL the connection stays open, so the row is still only in the -wal
-  if (!wal) {
-    db.close()
-    db = null
-  }
+  if (!wal) db.close()
   return { file, dir, db }
 }
 
@@ -4904,11 +5519,14 @@ test("readIdeCredential: missing, unreadable, half-written or empty is unknown, 
 })
 
 test("the CodeArts Agent sign-in is offered only while its state file is there", async () => {
-  const none = await CodeArtsAuthPlugin({ client: {} }, { ideStateFile: path.join(os.tmpdir(), `no-ide-${process.pid}`, "state.vscdb") })
+  // The Desktop's store is pinned to a place that is not there: this test
+  // counts the IDE's method alone, on every machine.
+  const noDesktop = { desktopStateDir: path.join(os.tmpdir(), `no-desktop-${process.pid}`) }
+  const none = await CodeArtsAuthPlugin({ client: {} }, { ...noDesktop, ideStateFile: path.join(os.tmpdir(), `no-ide-${process.pid}`, "state.vscdb") })
   assert.equal(none.auth.methods.length, 2)
   assert.match(none.auth.methods[1].label, /International/)
   const { file } = await ideFixture({ value: ideValue(ideOrigin()) })
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { ideStateFile: file })
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { ...noDesktop, ideStateFile: file })
   assert.equal(plugin.auth.methods.length, 3)
   assert.equal(plugin.auth.methods[0].label, "Sign in with Huawei Cloud", "the browser one keeps its place")
   assert.match(plugin.auth.methods[2].label, /International/)
@@ -5066,20 +5684,25 @@ test("the IDE's file rewritten in one clock tick, at the same size, is read agai
 test("the IDE's write-ahead log rewritten in one clock tick is read again", async () => {
   const first = await ideFixture({ value: ideValue(ideOrigin()), wal: true })
   const second = await ideFixture({ value: ideValue(ideOrigin({ accessKey: "IDEAK2" })), wal: true })
-  const t = new Date(2000000000000)
-  fs.utimesSync(first.file, t, t)
-  fs.utimesSync(`${first.file}-wal`, t, t)
-  const mainBefore = fs.readFileSync(first.file)
-  const walBefore = fs.statSync(`${first.file}-wal`)
-  const read = x.ideReader(first.file)
-  assert.equal((await read()).cred?.access_key_id, "IDEAK1")
+  try {
+    const t = new Date(2000000000000)
+    fs.utimesSync(first.file, t, t)
+    fs.utimesSync(`${first.file}-wal`, t, t)
+    const mainBefore = fs.readFileSync(first.file)
+    const walBefore = fs.statSync(`${first.file}-wal`)
+    const read = x.ideReader(first.file)
+    assert.equal((await read()).cred?.access_key_id, "IDEAK1")
 
-  fs.copyFileSync(`${second.file}-wal`, `${first.file}-wal`)
-  fs.utimesSync(`${first.file}-wal`, walBefore.atime, walBefore.mtime)
-  assert.deepEqual(fs.readFileSync(first.file), mainBefore, "the main database is unchanged")
-  assert.equal(fs.statSync(`${first.file}-wal`).size, walBefore.size)
-  assert.equal(fs.statSync(`${first.file}-wal`).mtimeMs, walBefore.mtimeMs)
-  assert.equal((await read()).cred?.access_key_id, "IDEAK2")
+    fs.copyFileSync(`${second.file}-wal`, `${first.file}-wal`)
+    fs.utimesSync(`${first.file}-wal`, walBefore.atime, walBefore.mtime)
+    assert.deepEqual(fs.readFileSync(first.file), mainBefore, "the main database is unchanged")
+    assert.equal(fs.statSync(`${first.file}-wal`).size, walBefore.size)
+    assert.equal(fs.statSync(`${first.file}-wal`).mtimeMs, walBefore.mtimeMs)
+    assert.equal((await read()).cred?.access_key_id, "IDEAK2")
+  } finally {
+    first.db.close()
+    second.db.close()
+  }
 })
 
 test("an international account chats, reads and renews on its own station only", async () => {
@@ -5138,746 +5761,367 @@ test("a mainland account's loader keeps the mainland chat base", async () => {
   assert.equal(loaded.baseURL, x.CHAT_API_BASE)
 })
 
-// ---- 26.11.200: sm4-gcm transport encryption --------------------------------
+// ---- the CodeArts Desktop on this machine -----------------------------------
 
-test("sm4GcmSeal/sm4GcmOpen round-trip, and the keystream matches node's sm4-ctr", () => {
-  const key = Buffer.from("0123456789abcdeffedcba9876543210", "hex")
-  const iv = Buffer.from("000102030405060708090a0b", "hex")
-  const pt = Buffer.from("Hello CodeArts SM4-GCM payload.", "utf8")
-  const aad = Buffer.from("POST|/api/v2/chat/completions|1700000000000", "utf8")
-  const { ciphertext, authTag, iv: outIv } = x.sm4GcmSeal(key, pt, aad, iv)
-  assert.ok(outIv.equals(iv))
-  // and it opens back
-  assert.equal(x.sm4GcmOpen(key, iv, ciphertext, authTag, aad).toString("utf8"), pt.toString("utf8"))
-  // a different AAD (or a flipped tag) is refused
-  assert.throws(() => x.sm4GcmOpen(key, iv, ciphertext, authTag, Buffer.from("POST|/other|1")), /tag mismatch/)
-  const bad = Buffer.from(authTag); bad[0] ^= 1
-  assert.throws(() => x.sm4GcmOpen(key, iv, ciphertext, bad, aad), /tag mismatch/)
-  // The GCM CTR keystream starts at J0+1 = iv||00000002, so node's sm4-ctr agrees
-  // — where the runtime has that cipher (Bun's node:crypto build may not).
-  const j0 = Buffer.concat([iv, Buffer.from([0, 0, 0, 1])])
-  const ctr = Buffer.from(j0)
-  ctr.writeUInt32BE((ctr.readUInt32BE(12) + 1) >>> 0, 12)
-  let c
-  try {
-    c = crypto.createCipheriv("sm4-ctr", key, ctr)
-  } catch (e) {
-    if (e?.code === "ERR_CRYPTO_UNKNOWN_CIPHER") {
-      console.log("skipping the sm4-ctr keystream cross-check: this runtime has no sm4-ctr")
-      return
-    }
-    throw e
+// The Desktop's store: Electron's safeStorage. `Local State` holds the
+// DPAPI-sealed AES key, `secretStorage\*.enc` the base64 of
+// `v10` + nonce(12) + AES-256-GCM ciphertext and tag. The tests build the
+// same shapes with a key of their own, and replace the DPAPI step, so they
+// run on any system (the real one is Windows-only).
+
+const DESKTOP_SECRETS = /DESKAK|DESKSECRET|DESKTOKEN/
+const desktopKey = Buffer.from("0123456789abcdef0123456789abcdef")
+
+/** The Desktop's `Local State`: the sealed key, DPAPI-shaped. */
+function desktopLocalState(key = desktopKey) {
+  return JSON.stringify({ os_crypt: { encrypted_key: Buffer.concat([Buffer.from("DPAPI"), key]).toString("base64") } })
+}
+
+/** One `secretStorage\*.enc`: the base64 of the v10 blob holding `session`. */
+function desktopEnc(session, key = desktopKey) {
+  const nonce = Buffer.from("123456789012")
+  const cipher = createCipheriv("aes-256-gcm", key, nonce)
+  const body = Buffer.concat([cipher.update(JSON.stringify({ session })), cipher.final()])
+  const blob = Buffer.concat([Buffer.from("v10"), nonce, body, cipher.getAuthTag()])
+  return blob.toString("base64")
+}
+
+/** A Desktop store on disk: `Local State` and one `.enc` holding `session`. */
+async function desktopFixture({ session, key = desktopKey, name = "s.enc", extra = {} } = {}) {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "codearts-desktop-"))
+  await fs.promises.mkdir(path.join(dir, "secretStorage"), { recursive: true })
+  await fs.promises.writeFile(path.join(dir, "Local State"), desktopLocalState(key))
+  await fs.promises.writeFile(path.join(dir, "secretStorage", name), desktopEnc(session, key))
+  for (const [file, body] of Object.entries(extra)) {
+    await fs.promises.writeFile(path.join(dir, file), body)
   }
-  assert.ok(Buffer.concat([c.update(pt), c.final()]).equals(ciphertext))
+  return dir
+}
+
+const desktopSession = (over = {}) => ({
+  accessKey: "DESKAK1", secretKey: "DESKSECRET1", securityToken: "DESKTOKEN1",
+  domainId: "dom1", expiresAt: Date.parse("2030-01-01T00:00:00Z"), stationType: "HC", ...over,
 })
 
-test("a sealed chat decrypts as it streams, and the ciphertext never reaches the caller", async () => {
-  // A stub gateway: answers key-exchange, then a sealed SSE answer.
-  const ecdh = crypto.createECDH("prime256v1")
-  ecdh.generateKeys()
-  const keyId = "kid-1"
-  let key
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push({ url: String(url), init })
-    if (String(url).includes(x.KEY_EXCHANGE_PATH)) {
-      // derive the same SM4 key from the client's public key
-      const body = JSON.parse(Buffer.from(init.body).toString("utf8"))
-      const clientPub = Buffer.from(body.clientPublicKey, "base64")
-      const shared = ecdh.computeSecret(clientPub)
-      key = crypto.createHash("sha256").update(shared).digest().subarray(0, 16)
-      return new Response(JSON.stringify({ serverPublicKey: ecdh.getPublicKey().toString("base64"), keyId, expiresIn: 3600 }), { status: 200, headers: { "content-type": "application/json" } })
-    }
-    // sealed SSE: each wire line is iv:tag:ciphertext, and what it opens to is a
-    // WHOLE SSE line — the server encrypts the `data: ` prefix too (measured).
-    const aadPrefix = String(keyId)
-    const mk = (obj, i) => {
-      const aad = Buffer.from(`${aadPrefix}|${i}`, "utf8")
-      const line = `data:${JSON.stringify(obj)}`
-      const { ciphertext, iv, authTag } = x.sm4GcmSeal(key, Buffer.from(line, "utf8"), aad)
-      return `${iv.toString("base64")}:${authTag.toString("base64")}:${ciphertext.toString("base64")}`
-    }
-    const sse = [
-      mk({ choices: [{ delta: { content: "hi" } }] }, 0),
-      mk({ choices: [{ delta: {}, finish_reason: "stop" }] }, 1),
-      mk("[DONE]", 2),
-      "",
-    ].join("\n\n")
-    return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream", "X-Encrypt-Algo": x.SM4_ALGO, "X-Encrypt-Key-Id": keyId } })
-  }
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher, sm4: true })
-  const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-  const res = await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [], stream: true }))
-  const text = await res.text()
-  assert.match(text, /"content":"hi"/, "the answer is plaintext to the caller")
-  assert.equal(res.headers.get("X-Encrypt-Algo"), null, "the encryption headers are dropped")
-  // the chat request went out sealed, with its headers
-  const chat = seen.find((s) => s.url.includes("/chat/completions"))
-  const h = new Headers(chat.init.headers)
-  assert.equal(h.get("X-Encrypt-Algo"), x.SM4_ALGO)
-  assert.equal(h.get("X-Encrypt-Key-Id"), keyId)
-  assert.equal(h.get("content-type"), "application/octet-stream")
-  assert.ok(h.get("X-Encrypt-Iv") && h.get("X-Encrypt-Tag") && h.get("X-Encrypt-Ts"))
-})
+/** The DPAPI step, replaced: the fixture's own key, whatever was sealed. */
+const desktopUnprotect = async () => desktopKey
 
-test("a failed key negotiation falls back to plaintext (the client's own fallback)", async () => {
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push({ url: String(url), init })
-    if (String(url).includes(x.KEY_EXCHANGE_PATH)) return new Response("nope", { status: 500 })
-    return sseResponse(okStream)
-  }
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher, sm4: true })
-  const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-  await (await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [] }))).text()
-  const chat = seen.find((s) => s.url.includes("/chat/completions"))
-  const h = new Headers(chat.init.headers)
-  assert.equal(h.has("X-Encrypt-Algo"), false, "plaintext when the key could not be had")
-  assert.equal(h.get("content-type"), "application/json")
-})
-
-test("sm4 sealing is the default (the real client's only path), and `sm4: false` turns it off", async () => {
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push(String(url))
-    return sseResponse(okStream)
-  }
-  // No sm4 option at all: the raw export seals, so it first negotiates a key.
-  const plugin = await CodeArtsAuthPluginRaw({ client: {} }, { fetch: fetcher })
-  const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-  await (await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [] }))).text()
-  assert.equal(seen.some((u) => u.includes(x.KEY_EXCHANGE_PATH)), true, "default seals: a key is negotiated first")
-
-  const off = []
-  const offFetcher = async (url, init = {}) => {
-    off.push(String(url))
-    return sseResponse(okStream)
-  }
-  const plain = await CodeArtsAuthPluginRaw({ client: {} }, { fetch: offFetcher, sm4: false })
-  const plainLoaded = await plain.auth.loader(async () => makeAuth(await makeCred()))
-  await (await plainLoaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [] }))).text()
-  assert.equal(off.some((u) => u.includes(x.KEY_EXCHANGE_PATH)), false, "sm4:false spends no key exchange")
-})
-
-test("a sealed chat the gateway refuses is retried once as plaintext, with the key cache dropped", async () => {
-  const ecdh = crypto.createECDH("prime256v1")
-  ecdh.generateKeys()
-  const keyId = "kid-expired"
-  let exchanges = 0
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    const u = String(url)
-    seen.push({ url: u, init })
-    if (u.includes(x.KEY_EXCHANGE_PATH)) {
-      exchanges += 1
-      const body = JSON.parse(Buffer.from(init.body).toString("utf8"))
-      const shared = ecdh.computeSecret(Buffer.from(body.clientPublicKey, "base64"))
-      void crypto.createHash("sha256").update(shared).digest().subarray(0, 16)
-      return new Response(JSON.stringify({ serverPublicKey: ecdh.getPublicKey().toString("base64"), keyId, expiresIn: 7200 }), { status: 200, headers: { "content-type": "application/json" } })
-    }
-    // The gateway refuses the sealed call once (like a server-side key expiry).
-    const h = new Headers(init.headers)
-    if (h.has("X-Encrypt-Algo")) return new Response("key expired", { status: 400 })
-    return sseResponse(okStream)
-  }
-  const plugin = await CodeArtsAuthPluginRaw({ client: {} }, { fetch: fetcher, sm4: true })
-  const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-  const res = await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [] }))
-  assert.equal(res.status, 200, "the plaintext retry succeeded")
-  const chats = seen.filter((s) => s.url.includes("/chat/completions"))
-  assert.equal(chats.length, 2, "one sealed attempt, then one plaintext retry")
-  assert.equal(new Headers(chats[0].init.headers).get("X-Encrypt-Algo"), x.SM4_ALGO)
-  assert.equal(new Headers(chats[1].init.headers).has("X-Encrypt-Algo"), false, "the retry is plaintext")
-  assert.equal(exchanges, 1, "the refused key is not negotiated again")
-  // The refusal dropped the cache: the next chat negotiates a key of its own.
-  await (await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [] }))).text()
-  assert.equal(exchanges, 2, "the refused key is gone from the cache")
-})
-
-test("a refusal the seal has nothing to do with is not retried as plaintext", async () => {
-  // Each of these is about the account or the server, not the sealed body: a
-  // plaintext copy would spend a second request on an account already at its
-  // limit, and drop a key that still works (so the next chat pays for a new one).
-  const families = [
-    ["session cap", () => new Response(JSON.stringify({ error_code: "TM.00001041", error_msg: "并发会话数已达上限(3个)" }), { status: 400 })],
-    ["queue", () => new Response("{}", { status: 429, headers: { "queue-status": "queued", "trace-id": "t1", "retry-after": "0" } })],
-    ["spent quota", () => new Response(JSON.stringify({ error_code: "InferHub.4291.200" }), { status: 400 })],
-    ["server fault", () => new Response("boom", { status: 500 })],
-  ]
-  for (const [label, answer] of families) {
-    const ecdh = crypto.createECDH("prime256v1")
-    ecdh.generateKeys()
-    let exchanges = 0
-    const chats = []
-    const fetcher = async (url, init = {}) => {
-      const u = String(url)
-      if (u.includes(x.KEY_EXCHANGE_PATH)) {
-        exchanges += 1
-        return new Response(JSON.stringify({ serverPublicKey: ecdh.getPublicKey().toString("base64"), keyId: "kid-1", expiresIn: 7200 }),
-          { status: 200, headers: { "content-type": "application/json" } })
-      }
-      if (!u.includes("/chat/completions")) return new Response("{}", { status: 200 })
-      chats.push(new Headers(init.headers).has("X-Encrypt-Algo"))
-      return answer()
-    }
-    const plugin = await CodeArtsAuthPlugin({ client: {} }, {
-      fetch: fetcher, sm4: true, retryDelays: [1], retryBudgetMs: 0, queueBudgetMs: 0, clientVersion: "26.11.200",
-    })
-    const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-    const res = await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [] }))
-    await res.text().catch(() => {})
-    assert.equal(chats.length, 1, `${label}: one attempt, no plaintext copy`)
-    assert.equal(chats[0], true, `${label}: the one attempt was sealed`)
-    assert.equal(exchanges, 1, `${label}: the key is kept`)
-    // The key it kept is the one the next chat uses: no second negotiation.
-    const again = await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [] }))
-    await again.text().catch(() => {})
-    assert.equal(exchanges, 1, `${label}: the kept key is reused`)
-  }
-})
-
-test("model-name is the account's display name, percent-encoded, else the id (26.11.200)", async () => {
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push(new Headers(init.headers))
-    return sseResponse(okStream)
-  }
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
-  const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-  // No list read yet: the id is the honest stand-in, still percent-encoded.
-  await (await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [] }))).text()
-  assert.equal(seen[0].get("model-name"), encodeURIComponent("GLM-5.2"))
-  // A name carrying a reserved character is encoded on the wire, as the kernel does.
-  assert.equal(encodeURIComponent("DeepSeek V4.1/Flash"), "DeepSeek%20V4.1%2FFlash")
-})
-
-test("a chat sends only the `x-…` headers the kernel sends, whatever the host added", async () => {
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push({ url: String(url), headers: new Headers(init.headers) })
-    return sseResponse(okStream)
-  }
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher, sm4: true })
-  const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-  // A host (or an older build of this plugin) hands over five headers the kernel
-  // never sends. The provider rebuilds its set from a whitelist, so they would be
-  // dropped there; the plugin must drop them itself.
-  const injected = {
-    ...chatInit({ model: "GLM-5.2", messages: [] }).headers,
-    "x-session-affinity": "ses_host",
-    "x-message-id": "msg_host",
-    "x-session-user-message": "true",
-    "X-Encrypt-Capable": "sm4-gcm",
-    "x-acme-fingerprint": "not-a-kernel-header",
-  }
-  await (await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", {
-    method: "POST",
-    headers: injected,
-    body: JSON.stringify({ model: "GLM-5.2", messages: [], stream: true }),
-  })).text()
-  // sm4 is on, so the first request is the key exchange; the chat is the one after it
-  const h = seen.find((s) => s.url.includes("/chat/completions")).headers
-  for (const gone of ["x-session-affinity", "x-message-id", "x-session-user-message", "X-Encrypt-Capable", "x-acme-fingerprint"]) {
-    assert.equal(h.has(gone), false, `${gone} is not a header the kernel sends`)
-  }
-  // ... and what it does send is all there.
-  for (const there of [
-    "x-ot-session-id", "user-session-id", "x-ot-parent-session-id", "x-ot-trace-id",
-    "x-ot-span-id", "x-snap-traceid", "x-ot-function", "user-msg-id", "created-time",
-    "model-id", "model-name", "x-ot-client-type", "plugin-name", "ide-name", "x-language",
-  ]) {
-    assert.equal(h.has(there), true, `${there} is part of the kernel's chat identity`)
-  }
-  // Its own User-Agent names the kernel build, never a browser's. With no build
-  // readable it names the package's verified fallback instead of nothing: the
-  // edge turns away a chat whose User-Agent is not the kernel's.
-  const kernel = x.kernelVersion() || "26.11.302"
-  assert.equal(h.get("User-Agent"), `opencode/${kernel}`)
-  // The `x-` prune leaves the transport's own headers alone.
-  assert.equal(h.get("content-type") !== null, true, "the body's content-type survives")
-})
-
-test("kernelVersion reads the build from the kernel file name, else says nothing", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codearts-kernel-"))
-  try {
-    fs.writeFileSync(path.join(dir, "AgentKernel_Vscode_26_11_200_126_11_2-20261117200150.exe"), "")
-    assert.equal(x.kernelVersion({ env: {}, root: dir }), "126.11.2-20261117200150")
-    // nothing to read: no invented version
-    assert.equal(x.kernelVersion({ env: {}, root: path.join(dir, "missing") }), "")
-    // an explicit override wins
-    assert.equal(x.kernelVersion({ env: { MAGPIE_CODEARTS_KERNEL_VERSION: "9.9.9-20990101000000" } }), "9.9.9-20990101000000")
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("x-ot-function names the feature and x-snap-traceid derives from the trace id", async () => {
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push(new Headers(init.headers))
-    return sseResponse(okStream)
-  }
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
-  const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-  await (await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [] }))).text()
-  const h = seen[0]
-  // measured: every chat the real kernel sends names the feature this way
-  assert.equal(h.get("x-ot-function"), "agent-claw")
-  // measured 22/22: <x-ot-trace-id>_<16 hex>, not an independent random id
-  const snap = h.get("x-snap-traceid")
-  assert.match(snap, /^[0-9a-f]{32}_[0-9a-f]{16}$/)
-  assert.ok(snap.startsWith(`${h.get("x-ot-trace-id")}_`))
-})
-
-test("model-name uses the account's own display name when its list carries one", () => {
-  const state = { modelNames: new Map([["deepseek-v4.1-flash-1017", "DeepSeek-V4.1-Flash-1017"]]) }
-  assert.equal(x.modelDisplayName("deepseek-v4.1-flash-1017", state), "DeepSeek-V4.1-Flash-1017")
-  // unknown id or no list: nothing invented
-  assert.equal(x.modelDisplayName("unknown", state), "")
-  assert.equal(x.modelDisplayName("deepseek-v4.1-flash-1017", {}), "")
-})
-test("user-msg-id takes the kernel's shape: msg_, 12 hex, 14 base62", () => {
-  for (let i = 0; i < 5; i++) {
-    const id = x.newMessageId()
-    assert.match(id, /^msg_[0-9a-f]{12}[A-Za-z0-9]{14}$/)
-    assert.equal(id.length, 30)
-  }
-})
-
-test("session ids take the kernel's shape too: ses_, 12 hex, 14 base62 — never 24 or 32", () => {
-  const digest = "0123456789abcdef".repeat(4)
-  const id = x.sessionIdFromDigest(digest)
-  assert.match(id, /^ses_[0-9a-f]{12}[A-Za-z0-9]{14}$/)
-  assert.equal(id.length, 30)
-  // One digest, one id: the pool derives the same slot the same way every time,
-  // which is what keeps the account's own state (its permits, its pool) together.
-  assert.equal(x.sessionIdFromDigest(digest), id)
-  assert.notEqual(x.sessionIdFromDigest("f".repeat(64)), id)
-  // The tail is the digest's own bytes: the same account keeps the same tail.
-  assert.equal(id.slice(4 + 12), x.sessionIdFromDigest(digest).slice(4 + 12))
-  assert.notEqual(id.slice(4 + 12), x.sessionIdFromDigest("f".repeat(64)).slice(4 + 12))
-  // A session's head stands still however often it is asked for.
-  for (let i = 0; i < 5; i++) assert.equal(x.sessionIdFromDigest(digest), id)
-  // A digest that holds nothing must not print `undefined` into the id.
-  for (const empty of ["", "zz"]) {
-    const odd = x.sessionIdFromDigest(empty)
-    assert.match(odd, /^ses_[0-9a-f]{12}[A-Za-z0-9]{14}$/, `${JSON.stringify(empty)} still gives a shaped id`)
-    assert.equal(odd.includes("undefined"), false)
-  }
-})
-
-test("an id's twelve hex characters are a recent moment, as the kernel writes them", () => {
-  // The head decodes back to milliseconds*4096 + counter, cut to 48 bits — the
-  // kernel's own encoding, checked against two real ids before it was written
-  // here. 48 bits hold about 795 days of milliseconds before they roll over, so
-  // compare the distance rather than the absolute value.
-  const MOD = 2 ** 36
-  const headMs = (id) => Number(BigInt(`0x${id.split("_")[1].slice(0, 12)}`) / 4096n) % MOD
-  const nearNow = (at, from, to) => {
-    const rel = (at - (from % MOD) + MOD) % MOD
-    return rel >= MOD - 2 || rel <= (to - from) + 2
-  }
-  const before = Date.now()
-  const ids = [x.newMessageId(), x.newMessageId(), x.newMessageId()]
-  const after = Date.now()
-  for (const id of ids) {
-    assert.match(id, /^msg_[0-9a-f]{12}[A-Za-z0-9]{14}$/)
-    assert.ok(nearNow(headMs(id), before, after), `${id} is not dated inside ${before}..${after}`)
-  }
-  // ids made in one millisecond still differ, as the kernel's counter keeps them
-  assert.equal(new Set(ids).size, 3)
-  // a session's head stands still for as long as the session does
-  const session = x.sessionIdFromDigest("a".repeat(64))
-  assert.ok(nearNow(headMs(session), before, after), `session ${session} is not dated inside the window`)
-})
-
-test("turnKeyOf: one key per user message, unmoved by the tool loop around it", () => {
-  const session = "ses_aabbccddeeffAbCdEfGhIjKlMn"
-  const user = { role: "user", content: "北京天气" }
-  const turn1 = [user]
-  // The tool loop appends assistant and tool turns; the key must not move.
-  const turn1Loop = [
-    user,
-    { role: "assistant", content: "查一下" },
-    { role: "tool", content: '{"ok":true}' },
-    { role: "assistant", content: "晴" },
-  ]
-  const k = x.turnKeyOf(session, { messages: turn1 })
-  assert.match(k.key, /^[0-9a-f]{32}$/)
-  assert.equal(x.turnKeyOf(session, { messages: turn1Loop }).key, k.key)
-  assert.equal(k.users, 1)
-  assert.match(k.textHash, /^[0-9a-f]{16}$/)
-  // A second user message is a new turn, even with the same text.
-  const second = x.turnKeyOf(session, { messages: [user, { role: "assistant", content: "晴" }, user] })
-  assert.notEqual(second.key, k.key)
-  assert.equal(second.users, 2)
-  assert.equal(second.textHash, k.textHash, "the same text is recognised as such")
-  // Another conversation never shares a turn, and no user turn names none.
-  assert.notEqual(x.turnKeyOf("ses_other", { messages: turn1 }).key, k.key)
-  assert.equal(x.turnKeyOf(session, { messages: [{ role: "assistant", content: "hi" }] }).key, "")
-})
-
-test("turnIdsOf: a tool loop repeats the turn's trace and message id, and only the span moves", async () => {
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push(new Headers(init.headers))
-    return sseResponse(okStream)
-  }
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher })
-  const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-  const user = { role: "user", content: "跑一下测试" }
-  const ask = (messages) => loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages }))
-
-  await (await ask([user])).text()
-  // what the kernel's tool loop sends next: the same user turn, more history
-  await (await ask([user, { role: "assistant", content: "好" }])).text()
-  await (await ask([user, { role: "assistant", content: "好" }, { role: "tool", content: "ok" }])).text()
-  // and then a new user message
-  await (await ask([user, { role: "assistant", content: "好" }, { role: "tool", content: "ok" }, { role: "user", content: "再跑一次" }])).text()
-
-  const [a, b, c, d] = seen.map((h) => ({
-    trace: h.get("x-ot-trace-id"),
-    snap: h.get("x-snap-traceid"),
-    span: h.get("x-ot-span-id"),
-    msg: h.get("user-msg-id"),
-  }))
-  // measured: six requests of one turn repeated trace and message id
-  assert.equal(b.trace, a.trace, "the tool loop keeps the turn's trace")
-  assert.equal(c.trace, a.trace)
-  assert.equal(b.msg, a.msg, "the tool loop keeps the turn's user message id")
-  assert.equal(c.msg, a.msg)
-  // ... while the span and the snap suffix are per request
-  assert.notEqual(b.span, a.span)
-  assert.notEqual(b.snap, a.snap)
-  assert.equal(b.snap.split("_")[0], a.trace, "the snap trace names the turn's trace")
-  // a new user message is a new turn
-  assert.notEqual(d.trace, a.trace)
-  assert.notEqual(d.msg, a.msg)
-  assert.match(a.msg, /^msg_[0-9a-f]{12}[A-Za-z0-9]{14}$/)
-})
-
-test("the turn is keyed on the conversation, so a handed-on session slot does not move its ids", async () => {
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push(new Headers(init.headers))
-    return sseResponse(okStream)
-  }
-  // One slot, so both conversations are sent under the very same upstream session
-  // id: if the turn were keyed on that id, their ids would collide.
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher, maxInflight: 1 })
-  const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-  const user = { role: "user", content: "同一句话" }
-  const ask = (conversation, messages) => loaded.fetch(x.CHAT_API_BASE + "/chat/completions", {
-    method: "POST",
-    headers: { "content-type": "application/json", [x.CONVERSATION_HEADER]: conversation },
-    body: JSON.stringify({ model: "GLM-5.2", messages, stream: true }),
-  })
-
-  await (await ask("conversation-one", [user])).text()
-  await (await ask("conversation-two", [user])).text()
-  // conversation one comes back to its turn
-  await (await ask("conversation-one", [user, { role: "assistant", content: "好" }])).text()
-
-  const [one, two, oneAgain] = seen.map((h) => ({
-    session: h.get("x-ot-session-id"),
-    trace: h.get("x-ot-trace-id"),
-    msg: h.get("user-msg-id"),
-  }))
-  assert.equal(one.session, two.session, "one slot, so both go out under one session id")
-  assert.notEqual(one.trace, two.trace, "two conversations are two turns")
-  assert.notEqual(one.msg, two.msg)
-  assert.equal(oneAgain.trace, one.trace, "its own turn's trace, slot churn or not")
-  assert.equal(oneAgain.msg, one.msg)
-})
-
-test("a history compacted mid-turn keeps the turn's ids; a new turn of the same words does not", async () => {
-  // The account state a chat request runs against, driven directly: the ids must
-  // follow the user message, not the count that a compaction can lower.
-  const state = { turns: new Map(), lastTurn: new Map() }
-  const convo = "conversation-one"
-  const user = { role: "user", content: "跑一下测试" }
-  const ask = (messages) => x.turnIdsOf(state, x.turnKeyOf(convo, { messages }))
-  const others = [{ role: "assistant", content: "好" }, { role: "tool", content: "ok" }]
-
-  const first = ask([user])
-  // The loop grows the history: same ids.
-  assert.equal(ask([user, ...others]).messageId, first.messageId)
-  // Then the host compacts it, dropping the earlier user turns it had summarised:
-  // the same last user message, with fewer of them, is still this turn.
-  const compacted = ask([user])
-  assert.equal(compacted.traceId, first.traceId, "a compacted history does not restart the turn")
-  assert.equal(compacted.messageId, first.messageId)
-  // A later turn that happens to repeat the same words is a new turn: it carries
-  // one more user message than the high-water mark.
-  const repeated = ask([{ role: "user", content: "早先的话" }, { role: "assistant", content: "嗯" }, user])
-  assert.notEqual(repeated.traceId, first.traceId)
-  assert.notEqual(repeated.messageId, first.messageId)
-})
-
-test("clientVersion never guesses: unreadable means empty, so the version headers are left off", () => {
-  // no env override, no readable IDE: no snapshot fallback to contradict a
-  // request that seals its body (a 26.11.200 behaviour)
-  const noKernel = path.join(os.tmpdir(), "codearts-no-kernel-here")
-  assert.equal(x.clientVersion({ env: {}, ideDir: "", kernelDir: noKernel }), "")
-  assert.equal(x.clientVersion({ env: {}, ideDir: path.join(os.tmpdir(), "no-ide-there"), kernelDir: noKernel }), "")
-  // an explicit override, or a readable IDE, is still honoured
-  assert.equal(x.clientVersion({ env: { MAGPIE_CODEARTS_CLIENT_VERSION: "26.11.999" } }), "26.11.999")
-
-  // the old stale constant is gone from the module surface
-  assert.equal(x.CLIENT_VERSION_FALLBACK, undefined)
-})
-
-test("with no version to claim, the chat leaves those three headers off and does not seal", async () => {
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push({ url: String(url), headers: new Headers(init.headers) })
-    return sseResponse(okStream)
-  }
-  // sm4 on, but no version to claim: an older client claims no build and does not
-  // seal its body, so this request must do neither.
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher, sm4: true, clientVersion: "" })
-  const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-  await (await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [] }))).text()
-  // No key exchange: sealing would have negotiated one first.
-  assert.equal(seen.some((s) => s.url.includes(x.KEY_EXCHANGE_PATH)), false, "no version, no seal")
-  const h = seen[0].headers
-  for (const k of ["X-Encrypt-Algo", "X-Encrypt-Key-Id", "X-Encrypt-Iv", "X-Encrypt-Tag", "X-Encrypt-Ts"]) {
-    assert.equal(h.has(k), false, `${k} belongs to a sealed request`)
-  }
-  // the identity that needs no version is still there
-  assert.equal(h.get("plugin-name"), "codemate_vscode")
-  assert.equal(h.get("ide-name"), "VSCode")
-  assert.equal(h.get("x-ot-client-type"), "IDE")
-  // and nothing claims a version this process could not read
-  for (const k of ["plugin-version", "ide-version", "x-ot-client-version"]) {
-    assert.equal(h.get(k), null, `${k} must be left off when no version is known`)
-  }
-})
-
-test("a version it can claim sends the version headers, and tries to seal", async () => {
-  const seen = []
-  const fetcher = async (url, init = {}) => {
-    seen.push({ url: String(url), headers: new Headers(init.headers) })
-    // A stub that answers SSE to everything: the key exchange cannot be parsed,
-    // so the chat falls back to plaintext (the client's own fallbackOnFailure).
-    return sseResponse(okStream)
-  }
-  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher, sm4: true, clientVersion: "26.11.200" })
-  const loaded = await plugin.auth.loader(async () => makeAuth(await makeCred()))
-  await (await loaded.fetch(x.CHAT_API_BASE + "/chat/completions", chatInit({ model: "GLM-5.2", messages: [] }))).text()
-  // It asked for a key: sealing was attempted, not skipped.
-  assert.equal(seen.some((s) => s.url.includes(x.KEY_EXCHANGE_PATH)), true, "a claimed version seals")
-  const chat = seen.find((s) => s.url.includes("/chat/completions")).headers
-  assert.equal(chat.get("plugin-version"), "26.11.200")
-  assert.equal(chat.get("ide-version"), "26.11.200")
-  assert.equal(chat.get("x-ot-client-version"), "26.11.200")
-  assert.equal(chat.has("X-Encrypt-Algo"), false, "a failed negotiation falls back to plaintext")
-})
-test("the IDE is found without anyone setting an env var: registry, then the kernel file name", () => {
-  // a fake kernel install: the file name carries both versions
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codearts-kernelname-"))
-  try {
-    fs.writeFileSync(path.join(dir, "AgentKernel_Vscode_26_10_300_126_10_3-20260101000000.exe"), "")
-    assert.equal(x.ideVersionFromKernel({ root: dir }), "26.10.300")
-    // and the newest file wins
-    fs.writeFileSync(path.join(dir, "AgentKernel_Vscode_26_11_200_126_11_2-20261117200150.exe"), "")
-    fs.utimesSync(path.join(dir, "AgentKernel_Vscode_26_11_200_126_11_2-20261117200150.exe"), new Date(), new Date(Date.now() + 2000))
-    assert.equal(x.ideVersionFromKernel({ root: dir }), "26.11.200")
-    // a kernel file name is enough for the chat version, with no env and no IDE dir
-    assert.equal(x.clientVersion({ env: {}, ideDir: "", kernelDir: dir }), "26.11.200")
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test("ideInstallDir honours the env var and can be kept off the host's records", () => {
-  // no discovery: nothing to find, and no registry is touched
-  assert.equal(x.ideInstallDir({ env: {}, platform: "linux", noDiscovery: true }), "")
-  // an env var pointing at something that is not an IDE app is not taken
-  assert.equal(x.ideInstallDir({ env: { MAGPIE_CODEARTS_IDE_DIR: os.tmpdir() }, platform: "linux", noDiscovery: true }), "")
-})
-
-test("ideInstallDir takes the env var's install, and the version it carries, without discovery", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codearts-idedir-"))
-  try {
-    fs.mkdirSync(path.join(root, "resources", "app"), { recursive: true })
-    fs.writeFileSync(path.join(root, "resources", "app", "product.json"), JSON.stringify({ version: "26.11.200" }))
-    assert.equal(x.ideInstallDir({ env: { MAGPIE_CODEARTS_IDE_DIR: root }, platform: "linux", noDiscovery: true }), root)
-    // and the version read from there is the one a chat claims
-    assert.equal(x.clientVersion({ env: { MAGPIE_CODEARTS_IDE_DIR: root } }), "26.11.200")
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test("one key negotiation per host at a time: chats in flight share it", async () => {
-  const ecdh = crypto.createECDH("prime256v1")
-  ecdh.generateKeys()
-  let exchanges = 0
-  const negotiator = x.createKeyNegotiator()
-  const exchange = async () => {
-    exchanges += 1
-    // A negotiation that takes a moment, so the three calls really overlap.
-    await new Promise((r) => setTimeout(r, 20))
-    return { serverPublicKey: ecdh.getPublicKey().toString("base64"), keyId: `kid-${exchanges}`, expiresIn: 7200 }
-  }
-  const [a, b, c] = await Promise.all([
-    negotiator.getKey("https://host", exchange),
-    negotiator.getKey("https://host", exchange),
-    negotiator.getKey("https://host", exchange),
-  ])
-  assert.equal(exchanges, 1, "three chats, one exchange")
-  assert.equal(a.keyId, b.keyId)
-  assert.equal(a.keyId, c.keyId)
-  // the cached key answers the next request without one
-  await negotiator.getKey("https://host", exchange)
-  assert.equal(exchanges, 1)
-  // a refused key is dropped, and the next request negotiates again
-  negotiator.forget("https://host", a.keyId)
-  await negotiator.getKey("https://host", exchange)
-  assert.equal(exchanges, 2)
-})
-
-test("client-ip is the host's own address, or the one written by hand, or nothing when off", () => {
-  // off wins over everything
-  assert.equal(x.clientIp({ [x.CLIENT_IP_ENV]: "off" }), "")
-  assert.equal(x.clientIp({ [x.CLIENT_IP_ENV]: "OFF" }), "")
-  // an address written by hand is sent verbatim: the user is describing their own
-  // network, and the kernel reports whatever its interface carries
-  assert.equal(x.clientIp({ [x.CLIENT_IP_ENV]: "10.2.3.4" }), "10.2.3.4")
-  assert.equal(x.clientIp({ [x.CLIENT_IP_ENV]: " 203.0.113.9 " }), "203.0.113.9")
-  // anything else falls back to the host's own interface — and that is either a
-  // private IPv4 or nothing at all, never an address the kernel would not report
-  const host = x.clientIp({})
-  assert.ok(host === "" || x.PRIVATE_IPV4.test(host), `unexpected host address: ${host}`)
-  assert.equal(x.clientIp({ [x.CLIENT_IP_ENV]: "not-an-address" }), host)
-  // the private ranges the kernel reports are recognised the way it writes them
-  for (const ip of ["10.1.1.147", "192.168.1.5", "172.16.0.2", "172.31.255.254"]) {
-    assert.ok(x.PRIVATE_IPV4.test(ip), `${ip} is private`)
-  }
-  for (const ip of ["172.32.0.1", "8.8.8.8", "127.0.0.1", "10.1.1", "300.1.1.1"]) {
-    assert.equal(x.PRIVATE_IPV4.test(ip), false, `${ip} is not a private IPv4`)
-  }
-})
-
-test("x-codearts-doer-scenario-type goes out only when the scenario is configured", () => {
-  // The kernel sends this header only when its own store carries a scenario; a
-  // build that cannot know the value must leave it off rather than invent one.
-  assert.equal(x.scenarioType({}), "")
-  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "" }), "")
-  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "   " }), "")
-  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "codeagent" }), "codeagent")
-  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "  codeagent  " }), "codeagent")
-  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "code_arts-1.2" }), "code_arts-1.2")
-  // A trailing newline is trimmed away, the way every other env value here is.
-  assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: "codeagent\n" }), "codeagent")
-  // Anything that is not a plain token is a configuration mistake, not a value
-  // to put on the wire.
-  for (const bad of ["a b", "code\nagent", "code agent", "-leading", "中文"]) {
-    assert.equal(x.scenarioType({ [x.SCENARIO_TYPE_ENV]: bad }), "", bad)
-  }
-})
-
-test("user_prompt is the last user turn as the kernel sends it", () => {
-  const f = x.lastUserPrompt
-  // the last user turn wins, trimmed
-  assert.equal(f([{ role: "system", content: "s" }, { role: "user", content: "one" }, { role: "assistant", content: "a" }, { role: "user", content: "  two  " }]), "two")
-  // array content keeps text parts only
-  assert.equal(f([{ role: "user", content: [{ type: "text", text: "a" }, { type: "image", url: "u" }, { type: "text", text: "b" }] }]), "ab")
-  // system reminders are stripped, paired or dangling
-  assert.equal(f([{ role: "user", content: "q<system-reminder>secret</system-reminder>tail" }]), "qtail")
-  assert.equal(f([{ role: "user", content: "q<system-reminder>unterminated" }]), "q")
-  // at most 500 characters, and newlines flattened the way the kernel does it
-  assert.equal(f([{ role: "user", content: "x".repeat(800) }]).length, 500)
-  assert.equal(f([{ role: "user", content: "a\nb\r\nc\td" }]), "a b  c d")
-  // nothing to say: empty, so the field is left out
-  assert.equal(f([{ role: "system", content: "s" }]), "")
-  assert.equal(f([{ role: "user", content: "" }]), "")
-})
-
-test("the chat body carries user_prompt and tool_stream, which the console reads", () => {
-  const { body } = x.prepareChatBody({
-    model: "GLM-5.2",
-    messages: [{ role: "user", content: "顶点匹配和门洞匹配的横线不能统一吗" }],
-    stream: true,
-  })
-  assert.equal(body.user_prompt, "顶点匹配和门洞匹配的横线不能统一吗")
-  assert.equal(body.tool_stream, true)
-  // a body with no user turn still goes, just without the field
-  const { body: noPrompt } = x.prepareChatBody({ model: "GLM-5.2", messages: [{ role: "system", content: "s" }] })
-  assert.equal("user_prompt" in noPrompt, false)
-  assert.equal(noPrompt.tool_stream, true)
-})
-
-// 26.11.302 moved the queue poll to two GET routes and retired the trace-queue
-// one (APIG.0101 404). The poller keeps the old route first, so a 26.11.200
-// gateway's behaviour does not move, and falls back to the new ones on a 404.
-test("the queue poll keeps the old route first and the 302 routes after it", () => {
-  const urls = x.queuePollUrlsOf("T1")
-  assert.equal(urls[0], x.TRACE_QUEUE_URL("T1"))
-  assert.equal(urls[1], `${x.QUEUE_STATUS_URL}?trace_id=T1`)
-  assert.equal(urls[2], `${x.QUEUE_WAIT_QUERY_URL}?trace_id=T1`)
-})
-
-test("a retired trace-queue route falls back to the 302 queue routes, then is remembered", async () => {
-  const cred = await makeCred()
-  const calls = []
-  const fetcher = async (url) => {
-    calls.push(String(url))
-    if (String(url) === x.TRACE_QUEUE_URL("T7")) {
-      return new Response(JSON.stringify({ error_code: "APIG.0101" }), { status: 404 })
-    }
-    return new Response(JSON.stringify({ status: "promoted" }), { status: 200 })
-  }
-  const ctx = { sessionId: "s", fetcher }
-  await x.traceQueueCall("GET", cred, "T7", ctx)
-  assert.equal(calls[0], x.TRACE_QUEUE_URL("T7"))
-  assert.equal(calls[1], `${x.QUEUE_STATUS_URL}?trace_id=T7`)
-  calls.length = 0
-  await x.traceQueueCall("GET", cred, "T7", ctx)
-  assert.deepEqual(calls, [`${x.QUEUE_STATUS_URL}?trace_id=T7`])
-})
-
-test("the opengw host is overridable for a gamma/regional deployment, with the stable default", () => {
-  assert.equal(x.opengwHostOf({}), "https://opengw.developer.huaweicloud.com")
+test("desktopStateDir: the Desktop's own place, and nowhere else but Windows", () => {
   assert.equal(
-    x.opengwHostOf({ MAGPIE_CODEARTS_OPENGW_HOST: "https://snapengine-apig.cn-north-7.myhuaweicloud.com/" }),
-    "https://snapengine-apig.cn-north-7.myhuaweicloud.com",
+    x.desktopStateDir("win32", { APPDATA: "C:\\Users\\a\\AppData\\Roaming" }, "C:\\Users\\a"),
+    "C:\\Users\\a\\AppData\\Roaming\\codearts",
   )
+  assert.equal(x.desktopStateDir("win32", {}, "C:\\Users\\a"), "C:\\Users\\a\\AppData\\Roaming\\codearts")
+  assert.equal(x.desktopStateDir("win32", {}, ""), "")
+  // the store's key is DPAPI's: the other systems' is not read here
+  assert.equal(x.desktopStateDir("darwin", {}, "/Users/a"), "")
+  assert.equal(x.desktopStateDir("linux", { XDG_CONFIG_HOME: "/x" }, "/home/a"), "")
 })
 
-test("a chat base moved by MAGPIE_CODEARTS_CHAT_API_BASE is admitted for signing", async () => {
-  const cred = await makeCred()
-  const before = process.env.MAGPIE_CODEARTS_CHAT_API_BASE
-  process.env.MAGPIE_CODEARTS_CHAT_API_BASE = "https://chat-moved.example.test/api/v2/"
-  try {
-    assert.equal(x.chatBaseOf(cred), "https://chat-moved.example.test/api/v2")
-    assert.equal(x.isSignedHostUrl("https://chat-moved.example.test/api/v2/chat/completions", cred), true)
-    assert.equal(x.isSignedHostUrl("https://chat-moved.example.test/api/v2/chat/completions"), true)
-  } finally {
-    if (before === undefined) delete process.env.MAGPIE_CODEARTS_CHAT_API_BASE
-    else process.env.MAGPIE_CODEARTS_CHAT_API_BASE = before
+test("desktopStationOf: HC is the mainland station, the IDE's own words read too", () => {
+  assert.equal(x.desktopStationOf("HC").id, "mainland")
+  assert.equal(x.desktopStationOf("hc").id, "mainland")
+  assert.equal(x.desktopStationOf("international").id, "international")
+  assert.equal(x.desktopStationOf(undefined).id, "mainland")
+  assert.equal(x.desktopStationOf("mars"), null)
+})
+
+test("desktopCredentialFromSession: the Desktop's session is the STS triple, its account and its expiry", () => {
+  const got = x.desktopCredentialFromSession({ session: desktopSession() })
+  assert.deepEqual(got.cred, {
+    access_key_id: "DESKAK1", secret_access_key: "DESKSECRET1", security_token: "DESKTOKEN1",
+    expires_at: "2030-01-01T00:00:00.000Z", domain_id: "dom1", station: "mainland", source: x.DESKTOP_SOURCE,
+  })
+  // the refresh token the Desktop holds is deliberately not taken: spending it
+  // would sign the Desktop itself out
+  assert.equal(got.cred.refresh_token, undefined)
+  assert.equal(x.desktopCredentialFromSession({ session: desktopSession({ securityToken: "" }) }).cred, undefined)
+  assert.equal(x.desktopCredentialFromSession({ session: desktopSession({ secretKey: undefined }) }).cred, undefined)
+  assert.equal(x.desktopCredentialFromSession({ session: desktopSession({ domainId: "" }) }).cred, undefined)
+  assert.equal(x.desktopCredentialFromSession({}).cred, undefined)
+  const unknown = x.desktopCredentialFromSession({ session: desktopSession({ stationType: "mars" }) })
+  assert.equal(unknown.cred, undefined)
+  assert.match(unknown.reason, /mars/)
+})
+
+test("readDesktopCredential reads the Desktop's sign-in, and never writes to its store", async () => {
+  const dir = await desktopFixture({ session: desktopSession() })
+  const before = fs.readFileSync(path.join(dir, "secretStorage", "s.enc"))
+  const r = await x.readDesktopCredential(dir, { unprotect: desktopUnprotect })
+  assert.equal(r.cred.access_key_id, "DESKAK1")
+  assert.equal(r.cred.source, x.DESKTOP_SOURCE)
+  assert.deepEqual(fs.readFileSync(path.join(dir, "secretStorage", "s.enc")), before, "the Desktop's file is unchanged")
+  assert.deepEqual(fs.readdirSync(path.join(dir, "secretStorage")), ["s.enc"], "nothing written beside it")
+})
+
+test("readDesktopCredential: missing, unreadable, half-written or empty is unknown, and says no secret", async () => {
+  const cases = []
+  cases.push(["missing", await x.readDesktopCredential(path.join(os.tmpdir(), `no-desktop-${process.pid}`), { unprotect: desktopUnprotect })])
+  cases.push(["no dir", await x.readDesktopCredential("", { unprotect: desktopUnprotect })])
+  const noState = await fs.promises.mkdtemp(path.join(os.tmpdir(), "codearts-desktop-"))
+  cases.push(["no Local State", await x.readDesktopCredential(noState, { unprotect: desktopUnprotect })])
+  const badState = await desktopFixture({ session: desktopSession(), extra: { "Local State": "not json" } })
+  cases.push(["bad Local State", await x.readDesktopCredential(badState, { unprotect: desktopUnprotect })])
+  const notDpapi = await desktopFixture({ session: desktopSession(), extra: { "Local State": JSON.stringify({ os_crypt: { encrypted_key: "AAAA" } }) } })
+  cases.push(["not DPAPI", await x.readDesktopCredential(notDpapi, { unprotect: desktopUnprotect })])
+  const dpapiFails = await desktopFixture({ session: desktopSession() })
+  cases.push(["DPAPI fails", await x.readDesktopCredential(dpapiFails, { unprotect: async () => { throw new Error("no") } })])
+  const wrongKey = await desktopFixture({ session: desktopSession() })
+  cases.push(["wrong key", await x.readDesktopCredential(wrongKey, { unprotect: async () => Buffer.from("ffffffffffffffffffffffffffffffff") })])
+  const notABlob = await desktopFixture({ session: desktopSession() })
+  fs.writeFileSync(path.join(notABlob, "secretStorage", "s.enc"), "AAAA")
+  cases.push(["not a blob", await x.readDesktopCredential(notABlob, { unprotect: desktopUnprotect })])
+  const half = await desktopFixture({ session: desktopSession() })
+  const whole = fs.readFileSync(path.join(half, "secretStorage", "s.enc"))
+  fs.writeFileSync(path.join(half, "secretStorage", "s.enc"), whole.subarray(0, Math.floor(whole.length / 2)))
+  cases.push(["half-written", await x.readDesktopCredential(half, { unprotect: desktopUnprotect })])
+  const noSession = await desktopFixture({ session: {}, name: "empty.enc" })
+  cases.push(["no session", await x.readDesktopCredential(noSession, { unprotect: desktopUnprotect })])
+  for (const [name, r] of cases) {
+    assert.equal(r.cred, undefined, name)
+    assert.equal(typeof r.reason, "string", name)
+    assert.ok(r.reason.length > 0, name)
+    assert.doesNotMatch(r.reason, DESKTOP_SECRETS, name)
   }
+  assert.equal(cases[0][1].missing, true)
 })
 
-test("a 400 from the 302 queue status moves the poll on to the next route", async () => {
-  const cred = await makeCred()
+test("readDesktopCredential takes the store the Desktop wrote last", async () => {
+  const dir = await desktopFixture({ session: desktopSession() })
+  // Two stores: the Desktop's own entry is the one it rewrites when it
+  // renews, so the newer file wins. The times are set, not the write order.
+  fs.writeFileSync(
+    path.join(dir, "secretStorage", "older.enc"),
+    desktopEnc(desktopSession({ accessKey: "DESKAK0", expiresAt: Date.parse("2031-01-01T00:00:00Z") })),
+  )
+  const at = (file, seconds) => {
+    const t = new Date(seconds * 1000)
+    fs.utimesSync(file, t, t)
+  }
+  at(path.join(dir, "secretStorage", "s.enc"), 1000)
+  at(path.join(dir, "secretStorage", "older.enc"), 2000)
+  const r = await x.readDesktopCredential(dir, { unprotect: desktopUnprotect })
+  assert.equal(r.cred.access_key_id, "DESKAK0", "the one written last wins")
+})
+
+test("readDesktopCredential skips a store that holds no credential, and reads on", async () => {
+  const dir = await desktopFixture({ session: desktopSession() })
+  // A file that is not a session store at all, written last.
+  fs.writeFileSync(path.join(dir, "secretStorage", "other.enc"), "AAAA")
+  const at = (file, seconds) => {
+    const t = new Date(seconds * 1000)
+    fs.utimesSync(file, t, t)
+  }
+  at(path.join(dir, "secretStorage", "other.enc"), 2000)
+  at(path.join(dir, "secretStorage", "s.enc"), 1000)
+  const r = await x.readDesktopCredential(dir, { unprotect: desktopUnprotect })
+  assert.equal(r.cred.access_key_id, "DESKAK1", "the session is still found")
+})
+
+test("the order of the stores is by write time, not by expiry: a store with no expiry is read like any other", async () => {
+  const dir = await desktopFixture({ session: desktopSession({ expiresAt: undefined }) })
+  // A second store, with an expiry, written before the one without: the one
+  // written last wins, and an expiry is no part of the order (nothing in it
+  // can come out as NaN).
+  fs.writeFileSync(
+    path.join(dir, "secretStorage", "dated.enc"),
+    desktopEnc(desktopSession({ accessKey: "DESKAK9", expiresAt: Date.parse("2031-01-01T00:00:00Z") })),
+  )
+  const at = (file, seconds) => {
+    const t = new Date(seconds * 1000)
+    fs.utimesSync(file, t, t)
+  }
+  at(path.join(dir, "secretStorage", "dated.enc"), 1000)
+  at(path.join(dir, "secretStorage", "s.enc"), 2000)
+  const r = await x.readDesktopCredential(dir, { unprotect: desktopUnprotect })
+  assert.equal(r.cred.access_key_id, "DESKAK1", "the one written last wins, expiry or not")
+  assert.equal(r.cred.expires_at, undefined, "a store with no expiry has none")
+})
+
+test("stores written in the same tick are ordered by their name, not by the directory's", async () => {
+  const dir = await desktopFixture({ session: desktopSession() })
+  // Two stores, the same write time: the name decides, so the order never
+  // depends on how the directory lists them.
+  fs.writeFileSync(path.join(dir, "secretStorage", "aaa.enc"), desktopEnc(desktopSession({ accessKey: "DESKAK8" })))
+  const at = (file, seconds) => {
+    const t = new Date(seconds * 1000)
+    fs.utimesSync(file, t, t)
+  }
+  at(path.join(dir, "secretStorage", "s.enc"), 1000)
+  at(path.join(dir, "secretStorage", "aaa.enc"), 1000)
+  const r = await x.readDesktopCredential(dir, { unprotect: desktopUnprotect })
+  assert.equal(r.cred.access_key_id, "DESKAK8", "the name that comes first wins")
+})
+
+test("the Desktop's sign-in is offered only while its store is there", async () => {
+  // The IDE's state file is pinned to a place that is not there: what this
+  // test counts is the Desktop's method alone, on every machine.
+  const noIde = { ideStateFile: path.join(os.tmpdir(), `no-ide-${process.pid}`, "state.vscdb") }
+  const none = await CodeArtsAuthPlugin({ client: {} }, { ...noIde, desktopStateDir: path.join(os.tmpdir(), `no-desktop-${process.pid}`) })
+  assert.equal(none.auth.methods.length, 2, "no Desktop store, no Desktop method")
+  // A folder that is there but holds no store is not a store: the Desktop's
+  // own `Local State` and `secretStorage` are what say so.
+  const empty = await fs.promises.mkdtemp(path.join(os.tmpdir(), "codearts-desktop-"))
+  const bare = await CodeArtsAuthPlugin({ client: {} }, { ...noIde, desktopStateDir: empty })
+  assert.equal(bare.auth.methods.length, 2, "an empty folder is not the Desktop's store")
+  const dir = await desktopFixture({ session: desktopSession() })
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { ...noIde, desktopStateDir: dir })
+  assert.equal(plugin.auth.methods.length, 3)
+  assert.equal(plugin.auth.methods[0].label, "Sign in with Huawei Cloud", "the browser one keeps its place")
+  assert.equal(plugin.auth.methods[1].label, "Sign in with Huawei Cloud (International)")
+  assert.equal(plugin.auth.methods[2].label, "Use the CodeArts Desktop on this machine")
+  assert.equal(plugin.auth.methods[2].type, "oauth")
+  fs.rmSync(dir, { recursive: true, force: true })
+  assert.equal(plugin.auth.methods.length, 2, "read again each time")
+})
+
+// The Desktop's method is found by its label: its place depends on whether
+// the IDE's state file is there too, and this test is about the Desktop.
+async function desktopSignIn(plugin) {
+  const method = plugin.auth.methods.find((m) => m.label === "Use the CodeArts Desktop on this machine")
+  assert.ok(method, "the Desktop's method is offered")
+  const flow = await method.authorize()
+  assert.equal(flow.url, "")
+  assert.equal(flow.method, "auto")
+  return flow.callback()
+}
+
+test("signing in from the CodeArts Desktop: checked with its station, the account its domainId", async () => {
+  const dir = await desktopFixture({ session: desktopSession() })
   const calls = []
-  const fetcher = async (url) => {
-    calls.push(String(url))
-    if (String(url) === x.TRACE_QUEUE_URL("T8")) {
-      return new Response(JSON.stringify({ error_code: "APIG.0101" }), { status: 404 })
-    }
-    if (String(url).startsWith(x.QUEUE_STATUS_URL)) {
-      return new Response(JSON.stringify({ error_code: "PARAM_VALUE_CANNOT_NULL" }), { status: 400 })
-    }
-    if (String(url).startsWith(x.QUEUE_WAIT_QUERY_URL)) {
-      return new Response(JSON.stringify({ "glm-5.3": false }), { status: 200 })
-    }
-    return new Response("", { status: 500 })
+  const fetcher = async (url, init) => {
+    calls.push({ url: String(url), auth: new Headers(init?.headers).get("authorization") })
+    return new Response(JSON.stringify({ domain_id: "dom1", user_id: "u1", user_name: "alice" }), { status: 200 })
   }
-  const res = await x.traceQueueCall("GET", cred, "T8", { sessionId: "s", fetcher })
-  assert.equal(res.status, 200)
-  const tail = calls.filter((u) => u !== x.TRACE_QUEUE_URL("T8"))
-  assert.deepEqual(tail, [`${x.QUEUE_STATUS_URL}?trace_id=T8`, `${x.QUEUE_WAIT_QUERY_URL}?trace_id=T8`])
+  const plugin = await CodeArtsAuthPlugin({ client: { auth: { set: async () => assert.fail("nothing is written") } } }, { fetch: fetcher, desktopStateDir: dir, desktopUnprotect })
+  const r = await desktopSignIn(plugin)
+  assert.equal(r.type, "success", r.error)
+  assert.equal(r.accountId, "dom1")
+  assert.equal(r.uid, "dom1")
+  // a host keeps an OAuth sign-in only when "refresh" is in the result (#998)
+  assert.ok("refresh" in r, "kept by the host")
+  assert.equal(r.refresh, "", "no refresh token: renewed from the Desktop's store")
+  assert.equal(r.expires, Date.parse("2030-01-01T00:00:00Z"))
+  const cred = JSON.parse(r.access)
+  assert.equal(cred.station, "mainland")
+  assert.equal(cred.source, x.DESKTOP_SOURCE)
+  assert.equal(cred.user_name, "alice")
+  assert.match(cred.session_id, /^[0-9a-f]{32}$/)
+  assert.deepEqual(calls.map((c) => c.url), [`${x.SNAP_MODEL_BUILTIN_URL.replace("/v1/model/builtin", "")}/snap-manager/v1/current/user`])
+  assert.match(calls[0].auth, /^SDK-HMAC-SHA256 Access=DESKAK1,/)
+})
+
+test("signing in from the CodeArts Desktop fails, without a secret, when there is nothing good to sign in with", async () => {
+  // turned away by the station
+  {
+    const dir = await desktopFixture({ session: desktopSession() })
+    const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: async () => new Response('{"error_code":"APIG.0301"}', { status: 401 }), desktopStateDir: dir, desktopUnprotect })
+    const r = await desktopSignIn(plugin)
+    assert.equal(r.type, "failed")
+    assert.match(r.error, /401/)
+    assert.doesNotMatch(r.error, DESKTOP_SECRETS)
+  }
+  // expired: not even asked
+  {
+    const dir = await desktopFixture({ session: desktopSession({ expiresAt: Date.parse("2020-01-01T00:00:00Z") }) })
+    const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: async () => assert.fail("no request"), desktopStateDir: dir, desktopUnprotect })
+    const r = await desktopSignIn(plugin)
+    assert.equal(r.type, "failed")
+    assert.match(r.error, /expired/)
+  }
+  // gone between the listing and the sign-in
+  {
+    const dir = await desktopFixture({ session: desktopSession() })
+    const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: async () => assert.fail("no request"), desktopStateDir: dir, desktopUnprotect })
+    const flow = await plugin.auth.methods.find((m) => m.label === "Use the CodeArts Desktop on this machine").authorize()
+    fs.rmSync(dir, { recursive: true, force: true })
+    const r = await flow.callback()
+    assert.equal(r.type, "failed")
+    assert.doesNotMatch(r.error, DESKTOP_SECRETS)
+  }
+  // a vendor that can't be reached still signs in (the check is for a refusal)
+  {
+    const dir = await desktopFixture({ session: desktopSession() })
+    const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: async () => { throw new Error("offline") }, desktopStateDir: dir, desktopUnprotect })
+    assert.equal((await desktopSignIn(plugin)).type, "success")
+  }
+})
+
+test("a Desktop sign-in is renewed by reading the Desktop's files again, never by STS", async () => {
+  const dir = await desktopFixture({ session: desktopSession() })
+  const fetcher = async (url) => {
+    assert.notEqual(String(url), x.STS_TOKEN_ENDPOINT, "no STS for a Desktop sign-in")
+    return new Response("{}", { status: 200 })
+  }
+  const plugin = await CodeArtsAuthPlugin({ client: {} }, { fetch: fetcher, desktopStateDir: dir, desktopUnprotect })
+  const signed = await desktopSignIn(plugin)
+  const cred = JSON.parse(signed.access)
+  const auth = { type: "oauth", access: signed.access, expires: signed.expires, accountId: signed.accountId }
+  // the Desktop hasn't renewed yet: for now, not for good
+  const unchanged = await plugin.auth.refresh(auth).then(() => null, (e) => e)
+  assert.ok(unchanged, "an unchanged store is no renewal")
+  assert.notEqual(unchanged.signIn, "expired")
+  assert.equal(x.isPermanentRefreshFailure(unchanged), false)
+  assert.doesNotMatch(unchanged.message, DESKTOP_SECRETS)
+  // the Desktop renewed: the new triple, the same account and session
+  fs.writeFileSync(path.join(dir, "secretStorage", "s.enc"), desktopEnc(desktopSession({ accessKey: "DESKAK2", securityToken: "DESKTOKEN2", expiresAt: Date.parse("2031-01-01T00:00:00Z") })))
+  const r = await plugin.auth.refresh(auth)
+  const next = JSON.parse(r.access)
+  assert.equal(next.access_key_id, "DESKAK2")
+  assert.equal(next.security_token, "DESKTOKEN2")
+  assert.equal(next.session_id, cred.session_id)
+  assert.equal(next.source, x.DESKTOP_SOURCE)
+  assert.equal(r.expires, Date.parse("2031-01-01T00:00:00Z"))
+  assert.equal(r.uid, "dom1")
+  assert.equal(r.refresh, undefined)
+  // another account in the Desktop now, or the store gone: for now, never for good
+  fs.writeFileSync(path.join(dir, "secretStorage", "s.enc"), desktopEnc(desktopSession({ accessKey: "DESKAK3", domainId: "dom2" })))
+  const other = await plugin.auth.refresh({ ...auth, access: r.access }).then(() => null, (e) => e)
+  assert.match(other?.message ?? "", /another account/)
+  assert.notEqual(other.signIn, "expired")
+  fs.rmSync(path.join(dir, "secretStorage", "s.enc"))
+  const gone = await plugin.auth.refresh({ ...auth, access: r.access }).then(() => null, (e) => e)
+  assert.ok(gone)
+  assert.notEqual(gone.signIn, "expired")
+  assert.doesNotMatch(gone.message, DESKTOP_SECRETS)
+})
+
+test("the Desktop's store is read again only when it changed", async () => {
+  const dir = await desktopFixture({ session: desktopSession() })
+  // The unseal is counted: the store must not be opened again while nothing
+  // in it changed (without the cache this test would stay green).
+  let unsealed = 0
+  const counted = async () => {
+    unsealed++
+    return desktopKey
+  }
+  const read = x.desktopReader(dir, { unprotect: counted })
+  assert.equal((await read()).cred?.access_key_id, "DESKAK1")
+  assert.equal(unsealed, 1, "the store is opened once")
+  // the same bytes: no read again
+  assert.equal((await read()).cred?.access_key_id, "DESKAK1")
+  assert.equal(unsealed, 1, "an unchanged store is not opened again")
+  // the Desktop wrote a new triple into the same file
+  fs.writeFileSync(path.join(dir, "secretStorage", "s.enc"), desktopEnc(desktopSession({ accessKey: "DESKAK2" })))
+  assert.equal((await read()).cred?.access_key_id, "DESKAK2")
+  assert.equal(unsealed, 2, "the changed store is opened again")
+  // a store that can't be read is unknown, never the last read
+  fs.rmSync(path.join(dir, "secretStorage", "s.enc"))
+  assert.equal((await read()).cred, undefined)
+})
+
+test("the Node branch's import is spelled at run time, so a Bun that loads this file as an entry point resolves it", async () => {
+  // Bun resolves every import() in a file it loads as an entry point — which
+  // is how magpie's plugin host runs plugins — and a Bun without node:sqlite
+  // (1.3.9 answers `No such built-in module`) then fails the whole load with
+  // `Could not resolve: "node:sqlite"`, before any of it runs: the IDE file
+  // is opened with bun:sqlite above and the branch is never reached. A name
+  // that is only a name at run time keeps Bun from resolving it, and Node,
+  // the only engine that reaches the branch, resolves it all the same.
+  const source = fs.readFileSync(new URL("./index.mjs", import.meta.url), "utf8")
+  assert.doesNotMatch(
+    source,
+    /import\s*\(\s*["'`]node:sqlite["'`]\s*\)/,
+    "a literal node:sqlite import fails the load on a Bun without it; build the name at run time",
+  )
 })

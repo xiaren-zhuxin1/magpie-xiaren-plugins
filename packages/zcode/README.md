@@ -17,7 +17,8 @@ over Anthropic's Messages API. Provider id: `zcode`.
   - A key it makes is made for the coding plan (`usageScene: 1`), as
     ZCode 4.0 makes it.
   - Since 0.1.77, when the site refuses to copy the key's secret (BigModel
-    answers 403 「请求地址不允许访问」), the plugin does what ZCode 4.0 does
+    answers 403 「请求地址不允许访问」, and since 0.1.83 also when the copy
+    route is gone: 404 「接口不存在」), the plugin does what ZCode 4.0 does
     for every key: it keeps where the key is and asks a short-lived project
     access token for it (`POST …/api_keys/<id>/access_tokens`, with
     `clientType: "zcode"`), and asks a new one two minutes before it ends.
@@ -97,7 +98,9 @@ over Anthropic's Messages API. Provider id: `zcode`.
   - Uses the account the ZCode app on this computer is signed in to, its
     China sign-in too: then the plan's key is read with the BigModel
     account ZCode linked to it, only while that link is the signed-in
-    account's. For
+    account's (its user id read as ZCode reads it: ZCode 4.0 and later keep
+    Z.ai's user as given, id under `user_id`; before 0.1.84 that link was
+    missed and the sign-in fell back to Z.ai). For
     every request it reads ZCode's own credentials (`~/.zcode/v2`), so it
     follows ZCode as it signs in again, renews its session or switches to a
     team's plan, but only while ZCode is signed in to that same account.
@@ -123,6 +126,14 @@ over Anthropic's Messages API. Provider id: `zcode`.
     instead. For an account with a GLM Coding Plan, the card says the
     gift plans' `-Trial` models need ZCode's sign-in, since a key lists
     none of them.
+  - Since 0.1.80 a key the coding plan refused 1113 is not asked again for
+    ten minutes: the refusal is the account's, not one request's (one
+    machine: five models asked of one such account, 1113 each, twice in
+    ten minutes). The requests behind it are answered with the same 429
+    and words, `Retry-After` saying when ZCode is asked again, and none is
+    sent. A card that reads a plan lets it go at once, as a plan bought is
+    served when the card shows it; one that reads none keeps it. The hold
+    lives in this process's memory, keyed by the key.
 
 ## Where the sign-in is kept
 
@@ -387,6 +398,17 @@ allowances can't be read as one. The model comes first because magpie's
 ring and account row cut a long name short: "ZCODE GLOBAL BUI…" (the
 Start Plan claimed on 10-29) said neither (#504).
 
+**A read the vendor refuses for want of a coding plan.** Z.ai answers the
+usage read of a key whose account has none with `当前用户不存在coding plan`,
+in a 200 that carries a code of its own or by HTTP's own refusal. Such a
+card's error says NO_PLAN_KEY, as a card that reads no plan does. For a
+sign-in with no ZCode session it says too how the gift plans are to be had
+again: for the app's own sign-in, added before ZCode 3.18 locked its
+credentials and left with the key it saved, to add ZCode app's sign-in
+again to follow ZCode. The set-aside line a card that read carries
+(GIFT_SIGN_IN) could not say it here: magpie hides a card's windows behind
+an error, and the card showed the vendor's words alone (since 0.1.80).
+
 **Gift plans that start later.** A plan on the balance whose `starts_at`
 is still to come (a Start Plan taking effect at 23:00 today) serves
 nothing yet: no request goes to it and its buckets don't count. The card
@@ -540,7 +562,12 @@ model leaves the config's list standing.
 A gift plan's models appear again as `<model>-Trial` entries, so a
 request can spend the gift's quota on purpose. A trial entry is listed
 while any live bucket serves its model, spent buckets included (a spent
-entry answers 429 rather than vanishing mid-session).
+entry answers 429 rather than vanishing mid-session). Since 0.1.80 a trial
+entry is spelled as ZCode's config spells the model, not only as this
+plugin's own table does: a model ZCode added since the table was written
+(GLM-5.4) goes by the catalog's spelling (GLM-5.4-Trial), where a bucket's
+lowercased name went as it came (glm-5.4-Trial). With ZCode's config out of
+reach the bucket's spelling is still all there is.
 
 Two plans can give one model (ZCode Trust Build and the Start Plan both
 give GLM-5.3-Flash). The server picks the bucket, so the usage card

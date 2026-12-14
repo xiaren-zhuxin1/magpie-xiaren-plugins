@@ -32,6 +32,7 @@ afterAll(() => (globalThis.fetch = real))
 afterEach(() => {
   globalThis.fetch = offline
   _internal.renewing.clear()
+  _internal.refusedRefresh.clear()
   _internal.renewed.clear()
   _internal.seenIdentities?.clear()
   _internal.desktopHeld.clear()

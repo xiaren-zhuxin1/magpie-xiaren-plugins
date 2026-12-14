@@ -64,7 +64,9 @@ leaves it unknown rather than keeping the old one's. WorkBuddy AI's
 sign-in ends a year after it was made, renewed or not. If
 the refresh fails, the old token is used while it lasts; an early renewal
 that fails is tried again after a minute, and after twice as long for each
-failure in a row.
+failure in a row. Since 0.2.64 each such failure is a warning in magpie's
+app.log (`renewing the WorkBuddy sign-in … failed`), with WorkBuddy's words
+and code or the network's error (ECONNRESET), never a token (plugins#2156).
 
 In magpie (0.1.684 or later) the plugin also gives `auth.refresh` with
 `refreshLead` of 5 minutes: magpie renews a browser sign-in 5 minutes
@@ -78,6 +80,29 @@ spent twice. A failed renewal, a refresh token past its end included,
 doesn't mark the account, as the built-in never did; magpie tries again
 later, and the old token is used meanwhile.
 OpenCode doesn't call `auth.refresh`; the check before each request stays.
+
+### Backups, Sync and a reinstall
+
+Each renewal spends the refresh token and WorkBuddy hands out a new one,
+so a copied sign-in stops working the next time either copy renews
+(the auth hook says `rotating: true`). magpie therefore leaves WorkBuddy's
+sign-ins out of Sync, out of "Back up by itself" and out of an export,
+even with sign-ins ticked: after a reinstall restored from any of them,
+every WorkBuddy account has to be signed in again, and nothing brings
+back sign-ins that were only on the wiped disk. A copy of
+`plugin-auth.json` doesn't help either.
+
+To take them across a reinstall or to another computer, move them into a
+backup file **before** the old system is gone (magpie 0.1.6124 or later):
+Settings › Sync and backup › Export…, tick "With the sign-ins:
+subscription accounts and plugin sign-ins", then under Advanced tick
+"Move the sign-ins that work on one computer at a time into the file"
+(`magpie backup --move-sign-ins <file>` on the command line). The
+computer stops using those accounts from then on. On the new system,
+Settings › Sync and backup › Import… with "Bring in the sign-ins too"
+on (`magpie restore <file>`). Import it on one computer only, and soon:
+the refresh tokens in it end when they would have here, about 30 days
+after their last renewal for a browser sign-in.
 
 An enterprise (team) account is asked for as the enterprise. A browser
 sign-in keeps the enterprise id WorkBuddy names for the account (from
@@ -102,17 +127,6 @@ An enterprise's own models (`custom:<name>|<name>`) are listed after the
 plan's, as WorkBuddy's own client lists them, with their context, output,
 images and efforts; the id goes to WorkBuddy as it is. Before 0.2.28 they
 were left out of the list.
-
-Since 0.2.41 the enterprise's policy on them is asked first: a member the
-enterprise forbids them to keeps the plan's models alone, as WorkBuddy's own
-CLI lists them. The ask is the one that client makes,
-`GET /v2/enterprises/<id>/member-custom-model-policy/user-check`, with its
-1.5-second timeout, five-minute cache and thirty-second fail-open: a policy
-that can't be read keeps the models rather than emptying a list on a slow
-network, and a `reason` of `INVALID_MODE` is a no whatever `allowed` says.
-Only an enterprise account is asked, only while the product config turns
-`EnableEnterpriseCustomModelPolicy` on (an absent flag is no filtering, as
-the CLI reads it), and only when the list is read at all.
 
 Which account a browser sign-in gives is chosen on WorkBuddy's own sign-in
 page. After a phone sign-in it lists the person's accounts (personal, a
@@ -215,16 +229,24 @@ are ignored. A kept signature WorkBuddy refuses (11159) is dropped and the
 chat sent again without it. They are kept in memory (2048 turns, 64 MB), so
 a restart forgets them and the next turn goes without, as before.
 
+What a run learned that shapes a chat's bytes is kept for the next (since
+0.2.55): the salt the conversation ids are made with, and for each build
+the system prompts WorkBuddy took only moved or with a comma (as their
+SHA-256, not their words) and the models given a reply after tool results.
+A conversation then goes on after magpie restarts or updates in the bytes
+its prompt cache holds, instead of being sent as written once more. The
+file is `opencode-workbuddy-auth/state.json` under `$XDG_DATA_HOME`
+(`~/.local/share`; `%LOCALAPPDATA%` on Windows), the user's alone (0600),
+written whole through a rename; one that can't be read is started over.
+`OPENCODE_WORKBUDDY_STATE` names another file.
+
 Each chat carries WorkBuddy's headers:
 - `Authorization`, `X-User-Id`, `X-Domain`, `X-Product: SaaS`, `X-IDE-Type: WorkBuddy`;
 - the desktop CLI's `User-Agent`, `WorkBuddy/<app> <appName>/<app> CLI/<cli>`:
   `WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0` on the China build and
-  `WorkBuddy/5.12.3 workbuddy-ai/5.12.3 CLI/2.181.0` on WorkBuddy AI (the
-  installed app, read 2026-12-06); `X-IDE-Version` is the app's version.
+  `WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0` on WorkBuddy AI, each
+  build's current app on 2026-12-11; `X-IDE-Version` is the app's version.
   A User-Agent not starting `WorkBuddy/<version>` is answered error 10085;
-- `X-Private-Data`: the CLI's model-optimization switch — `false` on a personal
-  account, where optimization is on by default, and `true` for an enterprise
-  one;
 - the client's, which WorkBuddy's usage list shows as the client that asked
   (使用端): `X-Agent-Purpose: conversation`, `X-IDE-Name: WorkBuddy`,
   `X-IDE-Version`, `X-Agent-Intent: craft`, `X-Requested-With`. Both builds
@@ -241,24 +263,27 @@ Each chat carries WorkBuddy's headers:
   conversation's is the session magpie (or OpenCode) names the request by,
   else the chat's first user message; nothing is made up when neither names
   one, a made-up conversation of the request's own being what splits one
-  conversation into many in the usage detail;
+  conversation into many in the usage detail. The ids are made with a salt
+  kept on disk (below), so a conversation keeps its ids after magpie
+  restarts;
 - what the CLI adds to a model request alone: `X-Agent-Type: main` on both
   builds, `X-Agent-Runtime: local-agent` (new in 5.9),
   `Accept: application/json`, and the `X-Stainless-*` headers of the OpenAI
-  SDK it sends through (openai 6.25.0 on Electron 37's Node v22.21.1, a
-  1200s timeout, no retries).
-
-Both versions above move with each WorkBuddy update. Rather than editing this
-file, point `MAGPIE_WORKBUDDY_DIR` at the installed app and they are read from
-it — `resources/install-manifest.json` (`appVersion`) and
-`resources/app.asar.unpacked/cli/package.json` (`version`). `MAGPIE_WORKBUDDY_APP_VERSION`
-and `MAGPIE_WORKBUDDY_CLI_VERSION` override either one outright, and
-`MAGPIE_WORKBUDDY_PRIVATE_DATA` sets `X-Private-Data` for an enterprise account
-(whose client sends `true`). Unset, the values measured here answer.
+  SDK it sends through (openai 7.39.0 on Electron 37's Node v22.21.1, a
+  1200s timeout, no retries);
+- `X-Private-Data: true`, which the CLI sets on every model request from
+  the user's "model optimization" setting: `true` says the user's data is
+  not used to optimize WorkBuddy's models (always so for an enterprise).
+  The plugin sends `true` whatever the agent sent. A chat to a custom
+  model (`custom:` or `custom-local:`) goes without it and without
+  `X-Agent-Intent`, as the CLI's does; the model list, usage and speech go
+  without `X-Private-Data` too.
 
 Not sent: `X-Device-Token`, which the desktop app gets from Tencent's
-native device SDK before each prompt, and a `traceparent`, which the CLI
-adds only while its server-side tracing is on.
+native device SDK before each prompt, a `traceparent`, which the CLI
+adds only while its server-side tracing is on, and `X-Wb-Uid`, which the
+client sends on its WebFetch and knowledge-search calls only, never on a
+chat.
 
 A WorkBuddy AI chat also carries, in its body, the `extra_vars` its own
 client sends (#691): `initiator: "user"` and `growthEvent`, a JSON string
@@ -402,88 +427,18 @@ space around it no longer lets it through. It also puts `"tool_calls": []` on
 every delta; since 0.2.6 only a list with a call in it lets the reply
 through as it came.
 
-
-### What 5.13.1 changed (checked 2026-12-14)
-
-WorkBuddy 5.13.1 (CLI 2.185.0) keeps every contract this package sends:
-`/v2/chat/completions`, `/v3/config`, `/v2/report`, `/v1/messages`, the
-enterprise `member-custom-model-policy` check, the sign-in routes
-(`/v2/*/auth/state`, `/v2/*/auth/token`, `/v2/*/login/account`), the
-TuringShield channel `109144`, the QIMEI keys, `cache_retention` and
-`reasoning_summary`, and `X-Device-Id-List`'s `{qimei36}` plus
-`{clickId, mediaCode: "yyb"}` shape.
-
-One header is new and is sent: **`X-Agent-Core: agent-cli`**, which 2.185.0
-puts on every conversation request, and so on every model request. The
-desktop's own gateway path carries no such header, so it belongs with the
-CLI-only ones (since 0.2.55).
-
-New and not sent: `/v2/otel/config` and `/v2/otel/report-status` are the
-CLI's managed OpenTelemetry lane; `X-Feature-Module` names a telemetry
-feature module this host has none of; `x-source-*` goes only to Tencent
-MaaS hosts (`tencentmaas.com` and its siblings), and `x-inference-caller*`
-only to a user's own proof hosts. A GPU device name
-(`WORKBUDDY_GPU_DEVICE_NAME`) is still an environment variable its CLI never
-reads, so it is not a request header.
-
-## The client's fingerprint (since 0.2.38)
-
-A request is only WorkBuddy's own client's if it says what that client says.
-Read off the installed app (WorkBuddy 5.11.3, re-read on 5.12.3 on 2026-12-06), these go on
-every request — a chat, `/v3/config`, the billing meter, the report:
-
-- **`X-Client-Product`, `X-Client-Platform`, `X-Client-Version`** — the app's
-  own client identity (`client-identity.js`): `workbuddy-desktop`, its word
-  for the OS (`macos`/`windows`/`linux`), and the app version the plugin
-  already reads for its `User-Agent`. A value the app would refuse as a
-  header is dropped, not reshaped.
-- **`x-codebuddy-request: 1`**, **`X-Model-ID`** (the chat's model), and one
-  trace per request — `traceparent`, its `b3` spelling, `X-B3-TraceId`,
-  `X-B3-SpanId`, `X-B3-Sampled`, `X-Trace-ID`. This is the gateway's own
-  (`applyGatewayHeaders` + `applyTraceHeaders`).
-- **`X-Custom-Channel-Id: unknown`** and **`X-Device-Id-List`** — the device
-  the app's auth-state provider adds
-  (`WorkbuddyAuthStateHeaderProvider`). The list is
-  `{"qimei36":"…"}` built from the app's **own** device id: read from the
-  cache the app keeps (`~/.workbuddy/qimei-cache.json`, read only — the
-  file is never written), else computed through the app's own SDK
-  (`koffi` → `resources/qimei.dll`, win32 key `0WIN070JLSH64IEE`) when
-  `MAGPIE_WORKBUDDY_DIR` points at an install. `MAGPIE_WORKBUDDY_DEVICE_ID`
-  names one outright. With no id known the list is left out, as the app's
-  provider leaves it out — and as the app logs, any feature that attributes
-  by device then goes unattributed.
-- In the body, on a chat only, and **off by default**: **`cache_retention`**
-  and **`reasoning_summary: "auto"`** — what WorkBuddy's own client adds
-  (`resolveCacheRetention`, `injectReasoningSummaryIfNeeded`). They are off
-  because a chat's bytes are pinned against 0.1.43 (`sent.test.mjs`) and a
-  long one is parsed once and never written out whole (`oneparse.test.mjs`,
-  plugins#461); a body field added by default rewrites every chat. Ask for
-  them with `MAGPIE_WORKBUDDY_CACHE_RETENTION` = `long` / `short` (or `on`
-  for the CLI's own default: `long`, `short` under its
-  `CODEBUDDY_DISABLE_PROMPT_CACHING_1H`), and
-  `MAGPIE_WORKBUDDY_REASONING_SUMMARY` = `auto`. They then go in **as bytes**,
-  before the object's closing brace, so the one-parse rule still holds. A
-  value the caller named is never rewritten, and a Claude model on Messages
-  goes as the agent sent it.
-
-- **`X-Device-Token`** (since 0.2.39) — the TuringShield token the desktop app
-  asks its own N-API bridge for before a prompt (`turing-sdk.js`:
-  `configure(channelId, productName, productVersion)`, then
-  `fetchDeviceToken`), and the one its check-in attaches by name
-  (`getCheckinRequestHeaders`). 5.12.3's `product.json` still names channelId
-  `109144`; the token lasts five minutes and is asked for again after that,
-  as the app refreshes its own. It is asked for in a **child node** running
-  the app's own bridge rather than loaded here — a native DLL has no business
-  in the host's process, and a crash there must not take a chat with it — so
-  it appears from the second request on, the first travelling without it the
-  way a chat the app sends before its SDK answered does.
-  `MAGPIE_WORKBUDDY_DEVICE_TOKEN` names one outright. Needs
-  `MAGPIE_WORKBUDDY_DIR`: without the app there is no bridge to ask.
-
-A claim WorkBuddy answers 401 while the account's credits still read was, until
-0.2.39, called `ineligible` — "that check-in takes WorkBuddy's own app". With
-the device token on the claim that reading is no longer the only one: read the
-account's own usage before calling it ineligible.
+DeepSeek's models may write a tool call in DeepSeek's own text markup
+(`<｜｜DSML｜｜ invoke name="…">`, one or two U+FF5C bars), and lose all but
+its closing tags: `deepseek-v4.1-flash-sg` answered a chat that offered tools
+with only `</｜｜DSML｜｜ invoke>` and `</｜｜DSML｜｜ calls>`, `finish_reason:
+"stop"` and no `tool_calls` (#2381), which the agent took as the answer.
+Since 0.2.69, in a chat that offered tools, a line that is nothing but such
+closing tags is dropped (a tag split across deltas is held until its line is
+whole), and a reply left with no visible text and no tool call ends as
+"the model's tool call, written as text, was cut short" (status 502; a JSON
+answer is a 502): magpie asks again or the group's next member, and rests
+nobody. Text that quotes a tag among other words goes as it came, and a chat
+that offered no tools is left alone.
 
 ## Models
 
@@ -491,8 +446,9 @@ When you are signed in, the models are the ones WorkBuddy's product config
 gives its CLI agent (`GET /v3/config`), with their context, image input and
 reasoning levels. Until then, or if WorkBuddy doesn't answer, the list below
 is used. Since 0.2.9 its models take images, as the config says of every
-model, except WorkBuddy AI's GLM models, whose images WorkBuddy AI drops
-(#572).
+model, except WorkBuddy AI's GLM-5.3, GLM-5.3-Flash and GLM-5.2, whose
+images WorkBuddy AI drops (#572). Since 0.2.58 another GLM model there, such
+as GLM-5.4, takes images when its config says so (#2108).
 
 `workbuddy`:
 - Auto
@@ -884,3 +840,31 @@ one it gives a failed answer (#149).
 An `inactive` answer is kept for the whole Beijing day: the plugin host
 gives it no recheck, and a manual refresh reads the kept one (tracked in
 [yetone/magpie#2696](https://github.com/yetone/magpie/issues/2696)).
+
+## This fork's client emulation
+
+Upstream keeps the client headers its package documents. This fork sends the
+whole set WorkBuddy's own desktop and CLI put on a request, read off the
+installed app (WorkBuddy 5.13.1, CLI 2.185.0 on 2026-12-14):
+
+- **`X-Client-Product`, `X-Client-Platform`, `X-Client-Version`** — the
+  app's own client identity (`client-identity.js`).
+- **`X-Custom-Channel-Id: unknown`** and **`X-Device-Id-List`** — the
+  auth-state provider's: `{qimei36}` from the app's own cache
+  (`~/.workbuddy/qimei-cache.json`, read only) or its SDK, plus, since
+  5.12.3, `{clickId, mediaCode: "yyb"}` from `CODEBUDDY_YYB_CLICK_ID` or
+  Windows' `Software\WorkBuddy` value `YybClickId`.
+- **`X-Device-Token`** — the TuringShield token, asked of the app's own
+  N-API bridge in a child node (channel 109144, five minutes).
+- **`x-codebuddy-request: 1`**, **`X-Model-ID`**, and one trace per request
+  (`traceparent`, `b3`, `X-B3-*`, `X-Trace-ID`); **`X-Agent-Core:
+  agent-cli`** from 2.185.0.
+- In a chat's body, off unless `MAGPIE_WORKBUDDY_CACHE_RETENTION` /
+  `MAGPIE_WORKBUDDY_REASONING_SUMMARY` ask: `cache_retention` and
+  `reasoning_summary`, set in as bytes so a long chat is parsed once.
+- The enterprise's `member-custom-model-policy/user-check` before its own
+  `custom:` models are listed.
+
+`MAGPIE_WORKBUDDY_DIR` points at the installed app so these follow it;
+`MAGPIE_WORKBUDDY_DEVICE_ID` and `MAGPIE_WORKBUDDY_DEVICE_TOKEN` name the
+two ids outright.
