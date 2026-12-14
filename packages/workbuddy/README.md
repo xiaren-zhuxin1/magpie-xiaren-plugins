@@ -403,28 +403,29 @@ every delta; since 0.2.6 only a list with a call in it lets the reply
 through as it came.
 
 
-### What 5.12.3 changed (checked 2026-12-06)
+### What 5.13.1 changed (checked 2026-12-14)
 
-WorkBuddy 5.12.3 (CLI 2.181.0) keeps every contract this package sends:
+WorkBuddy 5.13.1 (CLI 2.185.0) keeps every contract this package sends:
 `/v2/chat/completions`, `/v3/config`, `/v2/report`, `/v1/messages`, the
-enterprise `member-custom-model-policy` check, the TuringShield channel
-`109144`, the QIMEI keys, `cache_retention` and `reasoning_summary`. Two
-things moved, and one of them is sent:
+enterprise `member-custom-model-policy` check, the sign-in routes
+(`/v2/*/auth/state`, `/v2/*/auth/token`, `/v2/*/login/account`), the
+TuringShield channel `109144`, the QIMEI keys, `cache_retention` and
+`reasoning_summary`, and `X-Device-Id-List`'s `{qimei36}` plus
+`{clickId, mediaCode: "yyb"}` shape.
 
-- **`X-Device-Id-List` now carries the app-store click id**
-  (`{qimei36}`, plus `{clickId, mediaCode: "yyb"}` when there is one), and
-  the list goes out when **either** id is there, not only the QIMEI one.
-  The click id is `CODEBUDDY_YYB_CLICK_ID` when set, else Windows'
-  `HKCU`/`HKLM\Software\<win32RegValueName>` value `YybClickId` — read
-  here the same way (since 0.2.54).
-- **New headers that do not apply**: `x-source-*` goes only to Tencent MaaS
-  hosts (`tencentmaas.com` and its siblings), which neither build is;
-  `x-inference-caller*` comes from a user's own `CODEBUDDY_CUSTOM_HEADERS`
-  and is only sent to platform or internal proof hosts. Neither is sent here.
+One header is new and is sent: **`X-Agent-Core: agent-cli`**, which 2.185.0
+puts on every conversation request, and so on every model request. The
+desktop's own gateway path carries no such header, so it belongs with the
+CLI-only ones (since 0.2.55).
 
-A GPU device name (`WORKBUDDY_GPU_DEVICE_NAME`) is read by the desktop and
-passed to its daemon as an environment variable; the CLI never reads it, so
-it is not a request header and nothing is sent for it.
+New and not sent: `/v2/otel/config` and `/v2/otel/report-status` are the
+CLI's managed OpenTelemetry lane; `X-Feature-Module` names a telemetry
+feature module this host has none of; `x-source-*` goes only to Tencent
+MaaS hosts (`tencentmaas.com` and its siblings), and `x-inference-caller*`
+only to a user's own proof hosts. A GPU device name
+(`WORKBUDDY_GPU_DEVICE_NAME`) is still an environment variable its CLI never
+reads, so it is not a request header.
+
 ## The client's fingerprint (since 0.2.38)
 
 A request is only WorkBuddy's own client's if it says what that client says.

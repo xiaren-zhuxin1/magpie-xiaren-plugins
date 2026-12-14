@@ -59,6 +59,13 @@ test("carries the desktop app's client identity", async () => {
   expect(headers.get("x-client-version")).toBe(app)
 })
 
+test("names the core that makes the call, as 2.185.0 does", async () => {
+  // the CLI puts X-Agent-Core on every conversation request, and so on
+  // every model request; the desktop gateway path has no such header
+  const { headers } = await ask(chat())
+  expect(headers.get("x-agent-core")).toBe("agent-cli")
+})
+
 test("asks as the gateway does: x-codebuddy-request, X-Model-ID and one trace", async () => {
   const { headers } = await ask(chat())
   expect(headers.get("x-codebuddy-request")).toBe("1")

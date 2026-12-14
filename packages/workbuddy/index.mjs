@@ -89,8 +89,8 @@ const AI_MODELS = [
 // `WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0`) and answer when nothing is
 // configured, which keeps a test or a host without the app deterministic.
 const WORKBUDDY_DIR_ENV = "MAGPIE_WORKBUDDY_DIR"
-const WORKBUDDY_APP_VERSION = "5.12.3"
-const WORKBUDDY_CLI_VERSION = "2.181.0"
+const WORKBUDDY_APP_VERSION = "5.13.1"
+const WORKBUDDY_CLI_VERSION = "2.185.0"
 
 const readPackageJson = (file) => {
   try {
@@ -1018,6 +1018,10 @@ const STAINLESS_TIMEOUT_S = 1200
 
 function chatHeaders(site, headers, model) {
   headers.set("X-Agent-Type", "main")
+  // 2.185.0 names the core that makes the call, on every conversation
+  // request ("agent-cli" for the CLI's own); the desktop's own gateway
+  // path carries no such header, so it belongs with the CLI-only ones
+  headers.set("X-Agent-Core", "agent-cli")
   if (site.runtime) headers.set("X-Agent-Runtime", site.runtime)
   else headers.delete("X-Agent-Runtime")
   // the gateway's own two, as its model requests carry them (applyGatewayHeaders
