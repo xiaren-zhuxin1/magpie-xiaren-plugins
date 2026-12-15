@@ -868,3 +868,28 @@ installed app (WorkBuddy 5.13.1, CLI 2.185.0 on 2026-12-14):
 `MAGPIE_WORKBUDDY_DIR` points at the installed app so these follow it;
 `MAGPIE_WORKBUDDY_DEVICE_ID` and `MAGPIE_WORKBUDDY_DEVICE_TOKEN` name the
 two ids outright.
+
+### Checking it against the install
+
+The fingerprints above are read off an installed app, so they are only right
+while the install says the same. `conformance.test.mjs` reads the app
+`MAGPIE_WORKBUDDY_DIR` points at and fails when the two have drifted:
+
+- the app and CLI versions the User-Agent carries are its
+  `install-manifest.json` and `cli/package.json`;
+- the TuringShield channel and the QIMEI app keys are its `product.json`;
+- every string the emulation is built on (`X-Agent-Core` and `agent-cli`,
+  `x-codebuddy-request`, `X-Model-ID`, `X-Client-*`, `X-Device-Token`,
+  `member-custom-model-policy/user-check`, `cache_retention`,
+  `reasoning_summary`, `YybClickId`) is still in the CLI bundle it ships;
+- and a chat actually goes out with those versions and headers.
+
+Without an install there is nothing to compare against and the four tests
+skip, so CI needs no app:
+
+```sh
+tmp=$(mktemp -d); HOME=$tmp USERPROFILE=$tmp \
+  MAGPIE_WORKBUDDY_DIR=/path/to/WorkBuddy bun test packages/workbuddy/conformance.test.mjs
+```
+
+A red one here names the next thing to reverse, not a broken request.
