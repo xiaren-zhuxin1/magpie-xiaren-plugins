@@ -859,9 +859,20 @@ installed app (WorkBuddy 5.13.1, CLI 2.185.0 on 2026-12-14):
 - **`x-codebuddy-request: 1`**, **`X-Model-ID`**, and one trace per request
   (`traceparent`, `b3`, `X-B3-*`, `X-Trace-ID`); **`X-Agent-Core:
   agent-cli`** from 2.185.0.
-- In a chat's body, off unless `MAGPIE_WORKBUDDY_CACHE_RETENTION` /
-  `MAGPIE_WORKBUDDY_REASONING_SUMMARY` ask: `cache_retention` and
-  `reasoning_summary`, set in as bytes so a long chat is parsed once.
+- In a chat's body: **`cache_retention`, as the client sends it** — its own
+  window, `"long"`, or `"short"` under its `CODEBUDDY_DISABLE_PROMPT_CACHING_1H`;
+  `MAGPIE_WORKBUDDY_CACHE_RETENTION` names `long`/`short` outright, and
+  `off`/`none`/`false`/`0` is the one way to stop sending it. It goes in as
+  **bytes**, before the closing brace, so a long chat is still parsed once
+  and not rewritten (`oneparse.test.mjs`).
+- **`reasoning_summary: "auto"`, still off by default** (since 0.2.73): the
+  client adds it when a chat's thinking is on, and
+  `MAGPIE_WORKBUDDY_REASONING_SUMMARY=auto` sends it here. It is kept off
+  because, unlike the cache window, it asks the model for something extra in
+  the reply, and no measurement of what WorkBuddy's gateway does with it has
+  been made; the cache window is the client's own field and costs the reply
+  nothing. A value the caller named is never rewritten, and a Claude model on
+  Messages goes as the agent sent it.
 - The enterprise's `member-custom-model-policy/user-check` before its own
   `custom:` models are listed.
 

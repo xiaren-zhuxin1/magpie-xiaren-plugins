@@ -941,10 +941,14 @@ const CACHE_RETENTION_ENV = "MAGPIE_WORKBUDDY_CACHE_RETENTION"
 const REASONING_SUMMARY_ENV = "MAGPIE_WORKBUDDY_REASONING_SUMMARY"
 const CACHE_OFF_ENV = "CODEBUDDY_DISABLE_PROMPT_CACHING_1H"
 
+// cacheRetention is the window to name: the client's own by default ("long",
+// or "short" under its CODEBUDDY_DISABLE_PROMPT_CACHING_1H), long|short when
+// named, and nothing at all when turned off (off, none, false, 0) - the one
+// way this fork's request stops being the client's own.
 function cacheRetention() {
   const named = String(process.env[CACHE_RETENTION_ENV] ?? "").trim().toLowerCase()
   if (named === "long" || named === "short") return named
-  if (named !== "on" && named !== "1" && named !== "true") return ""
+  if (named === "off" || named === "none" || named === "false" || named === "0") return ""
   const off = String(process.env[CACHE_OFF_ENV] ?? "").trim().toLowerCase()
   return off === "1" || off === "true" ? "short" : "long"
 }

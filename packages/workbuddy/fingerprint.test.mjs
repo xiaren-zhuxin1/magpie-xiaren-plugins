@@ -122,13 +122,15 @@ test("sends the TuringShield device token the app's check-in carries", async () 
   expect(headers.get("x-device-token")).toBe("v3:token-from-the-test")
 })
 
-test("a chat's bytes stay a chat's bytes unless a switch asks for more", async () => {
+test("a chat carries the client's cache window, and a switch can take it away", async () => {
   // the body fields are off by default on purpose: a chat is pinned against
   // 0.1.43 (sent.test.mjs) and a long one is parsed once and never written out
   // whole (oneparse.test.mjs), so nothing is added unless asked for
   const plain = await ask(chat())
-  expect(plain.body.cache_retention).toBeUndefined()
+  // the client's own: it is there by default, and only a switch removes it
+  expect(plain.body.cache_retention).toBe("long")
   expect(plain.body.reasoning_summary).toBeUndefined()
+  expect((await ask(chat(), { env: { MAGPIE_WORKBUDDY_CACHE_RETENTION: "off" } })).body.cache_retention).toBeUndefined()
 })
 
 test("names the cache window when asked for, and keeps the caller's own", async () => {
@@ -170,7 +172,7 @@ test("a Claude model on Messages goes as the agent sent it", async () => {
   expect(headers.get("x-codebuddy-request")).toBe("1")
 })
 
-test("the cache window is off unless a switch names one", () => {
-  // unset is the default: nothing added (see the byte tests above)
-  expect(cacheRetention()).toBe("")
+test("the cache window is the client's own unless a switch says otherwise", () => {
+  // unset is the client's default, as its CLI latches it
+  expect(cacheRetention()).toBe("long")
 })
