@@ -918,9 +918,13 @@ installed app (WorkBuddy 5.13.2, CLI 2.185.0 on 2026-12-20):
   name is the computer's name with `.local` dropped, at most 64 characters,
   URI-encoded. The app's files are read, never written.
 
-`MAGPIE_WORKBUDDY_DIR` points at the installed app so these follow it;
-`MAGPIE_WORKBUDDY_DEVICE_ID` and `MAGPIE_WORKBUDDY_DEVICE_TOKEN` name the
-two ids outright.
+`MAGPIE_WORKBUDDY_DIR` points at the installed app for the device work (its
+QIMEI cache, its `product.json`, its TuringShield bridge) and for
+`conformance.test.mjs`. The app and CLI versions follow upstream's rules —
+`WORKBUDDY_APP_VERSION` / `WORKBUDDY_CLI_VERSION`, or the installed macOS app
+where newer, else the constants above — and `X-Client-Version` reads the same
+resolved version. `MAGPIE_WORKBUDDY_DEVICE_ID` and
+`MAGPIE_WORKBUDDY_DEVICE_TOKEN` name the two ids outright.
 
 ### Checking it against the install
 

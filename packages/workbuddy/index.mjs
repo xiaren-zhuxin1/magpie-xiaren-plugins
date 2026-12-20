@@ -999,11 +999,6 @@ function sign(site, a, headers) {
   for (const [k, v] of Object.entries(enterpriseHeaders(a))) headers.set(k, v)
 }
 
-// cliAgent is the User-Agent WorkBuddy's desktop CLI sends its API calls
-// (a chat, the product config) with: UserAgentHttpInterceptor's
-// buildUserAgent puts the platform (CLIENT_INFO_PLATFORM "WorkBuddy", at
-// the app's version) first, then the CLI's applicationName at the same
-// version, then CLIENT_INFO_USER_AGENT_EXTENSION, "CLI/<its version>".
 // ---- this fork's client emulation -------------------------------------------
 // WorkBuddy's desktop app puts more on a request than the headers above: its
 // own client identity, the device its auth-state provider adds, the
@@ -1354,7 +1349,11 @@ async function mayUseCustomModels(site, a, cfg) {
   if (cfg?.productFeatures?.EnableEnterpriseCustomModelPolicy !== true) return { allowed: true, reason: "feature off" }
   return customModelPolicy(site, a)
 }
-
+// cliAgent is the User-Agent WorkBuddy's desktop CLI sends its API calls
+// (a chat, the product config) with: UserAgentHttpInterceptor's
+// buildUserAgent puts the platform (CLIENT_INFO_PLATFORM "WorkBuddy", at
+// the app's version) first, then the CLI's applicationName at the same
+// version, then CLIENT_INFO_USER_AGENT_EXTENSION, "CLI/<its version>".
 function cliAgent(site) {
   const app = appOf(site)
   return `WorkBuddy/${app} ${site.appName}/${app} CLI/${cliOf(site)}`
