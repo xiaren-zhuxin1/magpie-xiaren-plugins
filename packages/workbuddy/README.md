@@ -903,14 +903,16 @@ installed app (WorkBuddy 5.13.2, CLI 2.185.0 on 2026-12-20):
   `off`/`none`/`false`/`0` is the one way to stop sending it. It goes in as
   **bytes**, before the closing brace, so a long chat is still parsed once
   and not rewritten (`oneparse.test.mjs`).
-- **`reasoning_summary: "auto"`, still off by default** (since 0.2.73): the
-  client adds it when a chat's thinking is on, and
-  `MAGPIE_WORKBUDDY_REASONING_SUMMARY=auto` sends it here. It is kept off
-  because, unlike the cache window, it asks the model for something extra in
-  the reply, and no measurement of what WorkBuddy's gateway does with it has
-  been made; the cache window is the client's own field and costs the reply
-  nothing. A value the caller named is never rewritten, and a Claude model on
-  Messages goes as the agent sent it.
+- **`reasoning_summary: "auto"`, sent as the client does** (since
+  0.2.81): the CLI's `injectReasoningSummaryIfNeeded` adds it whenever a
+  chat's thinking is on — an effort named (`reasoning_effort`, or
+  `reasoning.effort`) — and the caller named no `reasoning_summary` of its
+  own; a chat that names no effort is left as it came.
+  `MAGPIE_WORKBUDDY_REASONING_SUMMARY=off` (`none`/`false`/`0`) stops it.
+  A value the caller named is never rewritten, and a Claude model on
+  Messages goes as the agent sent it. (`extra_fields._meta` is not sent:
+  the CLI adds it only when the ACP caller passes
+  `_meta["codebuddy.ai"].extraFieldsMeta`, and a chat carries none by itself.)
 - The enterprise's `member-custom-model-policy/user-check` before its own
   `custom:` models are listed.
 - Since 5.13.2, **`X-Device-Id`, `X-Channel-Device-Id` and `X-Device-Name`**

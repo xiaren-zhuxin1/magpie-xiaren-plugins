@@ -143,14 +143,17 @@ test("names the cache window when asked for, and keeps the caller's own", async 
   expect((await ask(chat({ cache_retention: "short" }), { env: { MAGPIE_WORKBUDDY_CACHE_RETENTION: "long" } })).body.cache_retention).toBe("short")
 })
 
-test("asks for a thinking summary only when asked for, and only on a chat that thinks", async () => {
-  const auto = { MAGPIE_WORKBUDDY_REASONING_SUMMARY: "auto" }
-  // a chat that names its effort is the one whose thinking is on
-  expect((await ask(chat({ reasoning_effort: "high" }), { env: auto })).body.reasoning_summary).toBe("auto")
-  // one that names none is left as it came
-  expect((await ask(chat(), { env: auto })).body.reasoning_summary).toBeUndefined()
-  // and a caller's own summary is never rewritten
-  expect((await ask(chat({ reasoning_effort: "high", reasoning_summary: "detailed" }), { env: auto })).body.reasoning_summary).toBe("detailed")
+test("asks for a thinking summary as the client does: on a chat that thinks, unless switched off", async () => {
+  // the CLI's injectReasoningSummaryIfNeeded: with thinking on (an effort
+  // named) and no reasoning_summary of the caller's, it sets "auto"
+  expect((await ask(chat({ reasoning_effort: "high" }))).body.reasoning_summary).toBe("auto")
+  expect((await ask(chat({ reasoning: { effort: "high" } }))).body.reasoning_summary).toBe("auto")
+  // a chat that names no effort is left as it came
+  expect((await ask(chat())).body.reasoning_summary).toBeUndefined()
+  // a caller's own summary is never rewritten
+  expect((await ask(chat({ reasoning_effort: "high", reasoning_summary: "detailed" }))).body.reasoning_summary).toBe("detailed")
+  // and the switch stops it again (off / none / false / 0)
+  expect((await ask(chat({ reasoning_effort: "high" }), { env: { MAGPIE_WORKBUDDY_REASONING_SUMMARY: "off" } })).body.reasoning_summary).toBeUndefined()
 })
 
 test("what the switches add is set in as bytes, not by rewriting the chat", () => {

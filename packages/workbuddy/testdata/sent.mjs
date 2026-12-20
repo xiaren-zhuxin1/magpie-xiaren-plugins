@@ -79,11 +79,11 @@ export async function sentBy(mod, freeOnly = false) {
     // the growth event a WorkBuddy AI chat carries since 0.2.31 (#691) is
     // set as the body's last field; what is left is held to 0.1.43's bytes,
     // and the event to the conversation the request went as
-    // this fork appends the client's own cache_retention, and
-    // reasoning_summary when a caller asks for one, as the body's last
-    // fields; they come off here so what is held to 0.1.43's bytes is the
-    // rest, which those fields must not disturb
-    s = s.replace(/,"cache_retention":"[^"]*"(?=\}\s*$)/, "").replace(/,"reasoning_summary":"[^"]*"(?=\}\s*$)/, "")
+    // this fork appends the client's own cache_retention and, on a chat
+    // that names its effort, reasoning_summary, as the body's last fields;
+    // they come off here last field first, so what is held to 0.1.43's
+    // bytes is the rest, which those fields must not disturb
+    s = s.replace(/,"reasoning_summary":"[^"]*"(?=\}\s*$)/, "").replace(/,"cache_retention":"[^"]*"(?=\}\s*$)/, "")
     const grown = GROWN.exec(s)
     const row = { url: u, encoding: h.get("content-encoding"), body: "", conversation: h.get("x-conversation-id"), turn: h.get("x-conversation-request-id") }
     if (grown) {

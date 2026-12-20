@@ -1463,10 +1463,12 @@ function traceHeaders() {
   }
 }
 
-// cache_retention / reasoning_summary: the CLI's two body fields. The cache
-// window is the client's own and sent by default; the summary is off unless
-// MAGPIE_WORKBUDDY_REASONING_SUMMARY=auto asks. Both are set in as bytes so a
-// long chat is still parsed once and not rewritten.
+// cache_retention / reasoning_summary: the CLI's two body fields. Both are
+// the client's own and sent by default - the cache window always, the summary
+// on a chat that names its effort (see bodyFields). MAGPIE_WORKBUDDY_CACHE_RETENTION
+// =off|none|false|0 and MAGPIE_WORKBUDDY_REASONING_SUMMARY=off|none|false|0
+// stop them. Both are set in as bytes so a long chat is still parsed once
+// and not rewritten.
 const CACHE_RETENTION_ENV = "MAGPIE_WORKBUDDY_CACHE_RETENTION"
 const REASONING_SUMMARY_ENV = "MAGPIE_WORKBUDDY_REASONING_SUMMARY"
 const CACHE_OFF_ENV = "CODEBUDDY_DISABLE_PROMPT_CACHING_1H"
@@ -1490,7 +1492,11 @@ function bodyFields(chat) {
     const retain = cacheRetention()
     if (retain) out.cache_retention = retain
   }
-  if (chat.reasoning_summary === undefined && namesEffort(chat) && String(process.env[REASONING_SUMMARY_ENV] ?? "").trim().toLowerCase() === "auto") {
+  // the CLI's injectReasoningSummaryIfNeeded: with thinking on (an effort
+  // named) and no reasoning_summary of the caller's, it sets "auto"; a chat
+  // that names no effort is left as it came
+  const summary = String(process.env[REASONING_SUMMARY_ENV] ?? "").trim().toLowerCase()
+  if (chat.reasoning_summary === undefined && namesEffort(chat) && !(summary === "off" || summary === "none" || summary === "false" || summary === "0")) {
     out.reasoning_summary = "auto"
   }
   return out
