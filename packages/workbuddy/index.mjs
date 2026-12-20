@@ -112,10 +112,11 @@ const SITES = {
     ai: false,
     // the desktop app the requests are WorkBuddy's own client's of: its
     // version, its bundled CLI's (@genie/agent-cli), and the CLI's
-    // product.json applicationName. Read from WorkBuddy 5.12.3.45538627
-    // (CLI 2.181.0, product.json applicationName WorkBuddy), the update
-    // feed's current build on 2026-12-11 (plugins#2312).
-    app: "5.13.1",
+    // product.json applicationName. Read from WorkBuddy 5.13.2
+    // (CLI 2.185.0, product.json applicationName WorkBuddy, Electron
+    // 37.10.3-47) installed on 2026-12-18 and read 2026-12-20; 5.13.1
+    // before it (CLI 2.185.0) on 2026-12-14.
+    app: "5.13.2",
     cli: "2.185.0",
     appName: "WorkBuddy",
     // 5.9's CLI says on each chat where the agent runs; the desktop's own
@@ -726,7 +727,8 @@ function sign(site, a, headers) {
 // WorkBuddy's desktop app puts more on a request than the headers above: its
 // own client identity, the device its auth-state provider adds, the
 // TuringShield token, a trace, and the gateway's two. Read off WorkBuddy
-// 5.13.1 (CLI 2.185.0) on 2026-12-14; each is described where it is built.
+// 5.13.1 (CLI 2.185.0) on 2026-12-14 and again on 5.13.2 (CLI 2.185.0) on
+// 2026-12-20; each is described where it is built.
 
 // client-identity.js: the app's own product, platform word and version.
 const CLIENT_PRODUCT = "workbuddy-desktop"
@@ -845,6 +847,48 @@ function deviceHeaders() {
       ...(clicked ? { clickId: clicked, mediaCode: "yyb" } : {}),
     })
   }
+  return out
+}
+
+// device-report (5.13.2): the desktop's HTTP layer adds three headers to the
+// requests that carry a sign-in's state or a device report — POST
+// /v2/plugin/auth/state, a realm login, POST /v2/plugin/auth/sessions/report.
+// X-Device-Id and X-Channel-Device-Id are the same id, the app's own
+// (~/.workbuddy/device-id, or WORKBUDDY_DEVICE_ID when it names one the way
+// the app takes it: 8-64 of a-z, 0-9 and -); X-Device-Name is the computer's
+// name, ".local" dropped, at most 64 characters, URI-encoded. Only the
+// sign-in state request is made here; the file is read, never written.
+const DEVICE_REPORT_ID_ENV = "WORKBUDDY_DEVICE_ID"
+const DEVICE_REPORT_ID_RE = /^[a-z0-9-]{8,64}$/
+const DEVICE_REPORT_NAME_MAX = 64
+
+function deviceReportId() {
+  const given = String(process.env[DEVICE_REPORT_ID_ENV] ?? "").trim().toLowerCase()
+  if (given && DEVICE_REPORT_ID_RE.test(given)) return given
+  try {
+    const dir = String(process.env.WORKBUDDY_CONFIG_DIR ?? "").trim() || join(homedir(), ".workbuddy")
+    const id = readFileSync(join(dir, "device-id"), "utf8").trim().toLowerCase()
+    if (id) return id
+  } catch {}
+  return ""
+}
+
+function deviceReportName() {
+  let name = ""
+  try {
+    name = hostname()
+  } catch {}
+  const trimmed = String(name ?? "").trim().replace(/\.local$/i, "")
+  if (!trimmed) return ""
+  return encodeURIComponent(Array.from(trimmed).slice(0, DEVICE_REPORT_NAME_MAX).join(""))
+}
+
+function deviceReportHeaders() {
+  const id = deviceReportId()
+  if (!id) return {}
+  const out = { "X-Device-Id": id, "X-Channel-Device-Id": id }
+  const name = deviceReportName()
+  if (name) out["X-Device-Name"] = name
   return out
 }
 
@@ -3622,6 +3666,8 @@ async function browserSignIn(site) {
       "X-No-User-Id": "true",
       "X-No-Enterprise-Id": "true",
       "X-No-Department-Info": "true",
+      // 5.13.2: the desktop's device-report headers on the sign-in state
+      ...deviceReportHeaders(),
     }, {})
   } catch (e) {
     if (e instanceof WBError || e?.name === "AbortError") throw e
@@ -7628,4 +7674,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS, yybClickId, click, CLICK_ID_ENV, QIMEI_APP_KEY, CLIENT_PRODUCT, TURING_CHANNEL_ID }
+export const _internal = { OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS, yybClickId, click, CLICK_ID_ENV, QIMEI_APP_KEY, CLIENT_PRODUCT, TURING_CHANNEL_ID, deviceReportHeaders, deviceReportId, deviceReportName }

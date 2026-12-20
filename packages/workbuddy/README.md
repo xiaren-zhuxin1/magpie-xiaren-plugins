@@ -845,7 +845,7 @@ gives it no recheck, and a manual refresh reads the kept one (tracked in
 
 Upstream keeps the client headers its package documents. This fork sends the
 whole set WorkBuddy's own desktop and CLI put on a request, read off the
-installed app (WorkBuddy 5.13.1, CLI 2.185.0 on 2026-12-14):
+installed app (WorkBuddy 5.13.2, CLI 2.185.0 on 2026-12-20):
 
 - **`X-Client-Product`, `X-Client-Platform`, `X-Client-Version`** — the
   app's own client identity (`client-identity.js`).
@@ -875,6 +875,12 @@ installed app (WorkBuddy 5.13.1, CLI 2.185.0 on 2026-12-14):
   Messages goes as the agent sent it.
 - The enterprise's `member-custom-model-policy/user-check` before its own
   `custom:` models are listed.
+- Since 5.13.2, **`X-Device-Id`, `X-Channel-Device-Id` and `X-Device-Name`**
+  on the browser sign-in's `POST /v2/plugin/auth/state`: the desktop's
+  device-report headers. The two ids are the app's own `~/.workbuddy/device-id`
+  (or `WORKBUDDY_DEVICE_ID`, taken when it is 8-64 of a-z, 0-9 and -), and the
+  name is the computer's name with `.local` dropped, at most 64 characters,
+  URI-encoded. The app's files are read, never written.
 
 `MAGPIE_WORKBUDDY_DIR` points at the installed app so these follow it;
 `MAGPIE_WORKBUDDY_DEVICE_ID` and `MAGPIE_WORKBUDDY_DEVICE_TOKEN` name the
@@ -904,3 +910,34 @@ tmp=$(mktemp -d); HOME=$tmp USERPROFILE=$tmp \
 ```
 
 A red one here names the next thing to reverse, not a broken request.
+
+### What 5.13.2 changed (checked 2026-12-20)
+
+WorkBuddy 5.13.2 was installed on 2026-12-18 (Electron 37.10.3-47). Its CLI is
+still 2.185.0, the same as 5.13.1, so the model-request headers and body this
+package sends are unchanged: `X-Agent-Core: agent-cli`, `x-codebuddy-request`,
+`X-Model-ID`, the trace, `X-Client-*`, the device list, `X-Device-Token`,
+`cache_retention`, `reasoning_summary`. The desktop's gateway header builder
+(`applyGatewayHeaders`) is unchanged too. The TuringShield channel `109144`,
+the QIMEI app keys, 58 models and 21 agents in `product.json` are the same;
+the sign-in routes are still the wildcard `/v2/*/auth/state`, `/auth/token`,
+`/login/account` and so on, which the plugin's `/v2/plugin/...` paths match.
+
+New, and sent since 0.2.74: the desktop's **device-report** headers
+(`X-Device-Id`, `X-Channel-Device-Id`, `X-Device-Name`) on the paths that
+carry a sign-in's state or a device report — `/auth/state`,
+`/auth-v2/realms/<realm>/signin/<id>/login` and `/auth/sessions/report`. The
+browser sign-in's `POST /v2/plugin/auth/state` now carries them.
+
+New, not sent by this package:
+
+- **`POST /v2/plugin/auth/sessions/report`** once per device (no body; bearer
+  token and `X-Domain`), then **`POST /v2/plugin/auth/sessions/heartbeat`**
+  on a timer the answer sets — `next_heartbeat_seconds`, 30 s by default,
+  clamped to 10–3600 s; a failed heartbeat backs off to 5 minutes, a 404/501
+  is retried every 30 minutes. This is the desktop's `SessionPresenceService`;
+  this package keeps no background presence.
+- **`POST /v2/plugin/device/auth/code`**, a one-time browser login code that
+  the desktop turns into `/console/client-login?code=…&target=…` for its
+  own browser sign-in flow; this package's sign-in does not use it.
+
