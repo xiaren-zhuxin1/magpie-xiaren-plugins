@@ -105,11 +105,7 @@ test("the loader parses a long chat once", async () => {
     const res = await loader.fetch("https://synthetic.invalid/v2/chat/completions", { method: "POST", body, headers: { "content-type": "application/json" } })
     await res.text()
     expect(parses).toBe(1)
-    // the cache window is this fork's own addition; the rest must be the
-    // steps' own bytes
-    const sentBody = read(out)
-    delete sentBody.cache_retention
-    expect(sentBody).toEqual(read(stepByStep(body).body))
+    expect(read(out)).toEqual(read(stepByStep(body).body))
   } finally {
     globalThis.fetch = realFetch
     JSON.parse = realParse

@@ -125,8 +125,6 @@ test("a chat goes gzipped, as WorkBuddy's client sends it, on both builds", asyn
       expect(got.extra_vars.initiator).toBe("user")
       delete got.extra_vars
     }
-    // the cache window is this fork's own addition; the rest is the caller's
-    delete got.cache_retention
     expect(got).toEqual(JSON.parse(body))
     expect(c.wire.byteLength * 5).toBeLessThan(Buffer.byteLength(body))
   }
@@ -139,9 +137,7 @@ test("a body handed over as bytes goes gzipped too", async () => {
   await opts.fetch(CN_CHAT, { method: "POST", body: new TextEncoder().encode(body) })
   const [c] = chatsOf(sent)
   expect(c.headers.get("content-encoding")).toBe("gzip")
-  const got = JSON.parse(c.text)
-  delete got.cache_retention
-  expect(got).toEqual(JSON.parse(body))
+  expect(JSON.parse(c.text)).toEqual(JSON.parse(body))
 })
 
 test("a Claude request on Messages goes as it came: neither gzipped nor given an effort", async () => {

@@ -1,7 +1,7 @@
 // plugins#1670: a models listing saves the sign-in only when its token
 // changed. Each client.auth.set has magpie read every sign-in again, and
 // before magpie v0.1.4992 it listed every plugin again too, without end.
-import { test, expect, afterAll, beforeAll, afterEach, beforeEach } from "bun:test"
+import { test, expect, afterAll, beforeAll, afterEach } from "bun:test"
 import { homedir, tmpdir } from "node:os"
 import { realpathSync } from "node:fs"
 
@@ -10,10 +10,6 @@ beforeAll(async () => {
   if (![tmpdir(), realpathSync(tmpdir())].some((t) => homedir().startsWith(t))) throw new Error("run with HOME=$(mktemp -d) bun test")
   ;({ WorkBuddyAIAuthPlugin, _internal } = await import("./index.mjs"))
 })
-beforeEach(() => {
-  _internal.seenIdentities?.clear()
-})
-
 const offline = async () => { throw new Error("no network in tests") }
 const real = globalThis.fetch
 globalThis.fetch = offline

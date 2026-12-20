@@ -20,10 +20,7 @@ import { unz } from "./testdata/unz.mjs"
 let WorkBuddyAuthPlugin, WorkBuddyAIAuthPlugin, _internal
 beforeAll(async () => {
   // the loader tests sign in: no real sign-in may be read
-  if (![tmpdir(), realpathSync(tmpdir())].some((t) => homedir().startsWith(t))) throw new Error(
-      "run with HOME=$(mktemp -d) bun test (on Windows set USERPROFILE to a temp dir: "
-      + "node:os homedir() follows USERPROFILE there, not HOME)",
-    )
+  if (![tmpdir(), realpathSync(tmpdir())].some((t) => homedir().startsWith(t))) throw new Error("run with HOME=$(mktemp -d) bun test")
   ;({ WorkBuddyAuthPlugin, WorkBuddyAIAuthPlugin, _internal } = await import("./index.mjs"))
 })
 const offline = async () => { throw new Error("no network in tests") }
@@ -35,7 +32,6 @@ afterEach(() => {
   _internal.renewing.clear()
   _internal.refusedRefresh.clear()
   _internal.renewed.clear()
-  _internal.seenIdentities?.clear()
 })
 
 const CN = () => _internal.SITES.workbuddy

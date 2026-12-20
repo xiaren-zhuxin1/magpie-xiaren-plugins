@@ -7,7 +7,7 @@
 // on www.workbuddy.ai on 2026-10-23: a token it doesn't take gets 401 with
 // WWW-Authenticate error="invalid_token"; a refresh token it doesn't take
 // gets HTTP 401 {"code":12153, "msg":"...invalid_grant..."}.
-import { test, expect, afterAll, beforeAll, afterEach, beforeEach } from "bun:test"
+import { test, expect, afterAll, beforeAll, afterEach } from "bun:test"
 import { mkdirSync, writeFileSync, rmSync, realpathSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
@@ -15,16 +15,9 @@ import { unz } from "./testdata/unz.mjs"
 
 let WorkBuddyAuthPlugin, WorkBuddyAIAuthPlugin, _internal
 beforeAll(async () => {
-  if (![tmpdir(), realpathSync(tmpdir())].some((t) => homedir().startsWith(t))) throw new Error(
-      "run with HOME=$(mktemp -d) bun test (on Windows set USERPROFILE to a temp dir: "
-      + "node:os homedir() follows USERPROFILE there, not HOME)",
-    )
+  if (![tmpdir(), realpathSync(tmpdir())].some((t) => homedir().startsWith(t))) throw new Error("run with HOME=$(mktemp -d) bun test")
   ;({ WorkBuddyAuthPlugin, WorkBuddyAIAuthPlugin, _internal } = await import("./index.mjs"))
 })
-beforeEach(() => {
-  _internal.seenIdentities?.clear()
-})
-
 const offline = async () => { throw new Error("no network in tests") }
 const real = globalThis.fetch
 globalThis.fetch = offline
@@ -34,7 +27,6 @@ afterEach(() => {
   _internal.renewing.clear()
   _internal.refusedRefresh.clear()
   _internal.renewed.clear()
-  _internal.seenIdentities?.clear()
   _internal.desktopHeld.clear()
 })
 
