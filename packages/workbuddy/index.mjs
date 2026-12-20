@@ -84,7 +84,75 @@ const AI_MODELS = [
 // versions above are per site; this package's device work reads the install
 // (its QIMEI cache, its product.json, its TuringShield bridge) when it is set.
 const WORKBUDDY_DIR_ENV = "MAGPIE_WORKBUDDY_DIR"
-const workbuddyDir = () => String(process.env[WORKBUDDY_DIR_ENV] ?? "").trim()
+
+// The payload of an installed WorkBuddy (the directory that holds resources/)
+// when MAGPIE_WORKBUDDY_DIR names none: the installer keeps versions/<x.y.z>/
+// beside its launcher (D:\WorkBuddy\WorkBuddy.exe is the 5.12.3 launcher; the
+// 5.13.2 app itself lives in versions\5.13.2), and the registry's uninstall
+// entry names that launcher. The newest versioned payload wins. Once found it
+// is kept for the process. Tests (NODE_ENV=test) never look, and an explicit
+// MAGPIE_WORKBUDDY_DIR always wins.
+let foundWorkbuddyDir
+const workbuddyPayload = (dir) => {
+  try {
+    return statSync(join(dir, "resources", "app.asar.unpacked", "native", "turing-sdk", "index.cjs")).isFile()
+  } catch {
+    return false
+  }
+}
+function workbuddyRoots() {
+  const roots = []
+  if (process.platform === "win32") {
+    for (const hive of ["HKLM", "HKCU"]) {
+      try {
+        const out = execFileSync("reg", ["query", `${hive}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall`, "/s", "/f", "WorkBuddy", "/d"], {
+          encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
+        })
+        for (const line of String(out).split(/\r?\n/)) {
+          const m = /^\s*UninstallString\s+REG_\w+\s+(.+?)\s*$/.exec(line)
+          if (!m) continue
+          const raw = m[1]
+          const exe = raw.startsWith('"') ? raw.slice(1, raw.indexOf('"', 1)) : (raw.match(/^.*?\.exe/i)?.[0] ?? raw)
+          if (exe) roots.push(dirname(exe))
+        }
+      } catch {}
+    }
+  }
+  const homes = [process.env.LOCALAPPDATA, process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].filter(Boolean)
+  for (const home of homes) roots.push(join(home, "Programs", "WorkBuddy"), join(home, "WorkBuddy"))
+  if (process.platform === "darwin") roots.push("/Applications/WorkBuddy.app/Contents")
+  return roots
+}
+function workbuddyDirIn(root) {
+  // a launcher's own directory can hold an older payload beside versions/;
+  // the newest versioned payload is the app that runs, so it goes first
+  try {
+    const names = readdirSync(join(root, "versions"), { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith("."))
+      .map((d) => d.name)
+      .sort((x, y) => y.localeCompare(x, undefined, { numeric: true }))
+    for (const name of names) {
+      const dir = join(root, "versions", name)
+      if (workbuddyPayload(dir)) return dir
+    }
+  } catch {}
+  if (workbuddyPayload(root)) return root
+  return ""
+}
+function detectWorkbuddyDir(roots = workbuddyRoots()) {
+  for (const root of roots) {
+    const dir = workbuddyDirIn(root)
+    if (dir) return dir
+  }
+  return ""
+}
+const workbuddyDir = () => {
+  const given = String(process.env[WORKBUDDY_DIR_ENV] ?? "").trim()
+  if (given) return given
+  if (process.env.NODE_ENV === "test") return ""
+  if (foundWorkbuddyDir === undefined) foundWorkbuddyDir = detectWorkbuddyDir()
+  return foundWorkbuddyDir
+}
 
 const readPackageJson = (file) => {
   try {
@@ -8586,4 +8654,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, TURING_CHANNEL_ID, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS, yybClickId, click, CLICK_ID_ENV, QIMEI_APP_KEY, CLIENT_PRODUCT, deviceReportHeaders, deviceReportId, deviceReportName, deviceTokenAsync, turing, presence, presenceObserve, presenceStop, presenceTick, presenceFingerprint, presenceMarkerFile, presenceNextMs, presenceEnabled, rawDeviceName, TURING_WARM_WAIT_MS, device }
+export const _internal = { OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, TURING_CHANNEL_ID, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS, yybClickId, click, CLICK_ID_ENV, QIMEI_APP_KEY, CLIENT_PRODUCT, deviceReportHeaders, deviceReportId, deviceReportName, deviceTokenAsync, turing, presence, presenceObserve, presenceStop, presenceTick, presenceFingerprint, presenceMarkerFile, presenceNextMs, presenceEnabled, rawDeviceName, TURING_WARM_WAIT_MS, device, detectWorkbuddyDir, workbuddyDir, workbuddyDirIn }

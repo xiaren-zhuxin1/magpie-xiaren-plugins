@@ -939,7 +939,12 @@ installed app (WorkBuddy 5.13.2, CLI 2.185.0 on 2026-12-20):
 
 `MAGPIE_WORKBUDDY_DIR` points at the installed app for the device work (its
 QIMEI cache, its `product.json`, its TuringShield bridge) and for
-`conformance.test.mjs`. The app and CLI versions follow upstream's rules —
+`conformance.test.mjs`. When it is unset the device work finds the install
+itself (since 0.2.82): the Windows uninstall entry names the launcher, and the
+newest `versions/<x.y.z>/` payload beside it is used — on this machine
+`D:\WorkBuddy\WorkBuddy.exe` is the old 5.12.3 launcher while the running
+app, whose bridge answers the device token, is `versions\5.13.2`. The app
+and CLI versions follow upstream's rules —
 `WORKBUDDY_APP_VERSION` / `WORKBUDDY_CLI_VERSION`, or the installed macOS app
 where newer, else the constants above — and `X-Client-Version` reads the same
 resolved version. `MAGPIE_WORKBUDDY_DEVICE_ID` and
