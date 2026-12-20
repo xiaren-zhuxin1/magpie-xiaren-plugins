@@ -876,3 +876,103 @@ one it gives a failed answer (#149).
 An `inactive` answer is kept for the whole Beijing day: the plugin host
 gives it no recheck, and a manual refresh reads the kept one (tracked in
 [yetone/magpie#2696](https://github.com/yetone/magpie/issues/2696)).
+
+## This fork's client emulation
+
+Upstream keeps the client headers its package documents. This fork sends the
+whole set WorkBuddy's own desktop and CLI put on a request, read off the
+installed app (WorkBuddy 5.13.2, CLI 2.185.0 on 2026-12-20):
+
+- **`X-Client-Product`, `X-Client-Platform`, `X-Client-Version`** — the
+  app's own client identity (`client-identity.js`).
+- **`X-Custom-Channel-Id: unknown`** and **`X-Device-Id-List`** — the
+  auth-state provider's: `{qimei36}` from the app's own cache
+  (`~/.workbuddy/qimei-cache.json`, read only) or its SDK, plus, since
+  5.12.3, `{clickId, mediaCode: "yyb"}` from `CODEBUDDY_YYB_CLICK_ID` or
+  Windows' `Software\WorkBuddy` value `YybClickId`.
+- **`X-Device-Token`** — the TuringShield token, asked of the app's own
+  N-API bridge in a child node (channel 109144, five minutes).
+- **`x-codebuddy-request: 1`**, **`X-Model-ID`**, and one trace per request
+  (`traceparent`, `b3`, `X-B3-*`, `X-Trace-ID`); **`X-Agent-Core:
+  agent-cli`** from 2.185.0.
+- In a chat's body: **`cache_retention`, as the client sends it** — its own
+  window, `"long"`, or `"short"` under its `CODEBUDDY_DISABLE_PROMPT_CACHING_1H`;
+  `MAGPIE_WORKBUDDY_CACHE_RETENTION` names `long`/`short` outright, and
+  `off`/`none`/`false`/`0` is the one way to stop sending it. It goes in as
+  **bytes**, before the closing brace, so a long chat is still parsed once
+  and not rewritten (`oneparse.test.mjs`).
+- **`reasoning_summary: "auto"`, still off by default** (since 0.2.73): the
+  client adds it when a chat's thinking is on, and
+  `MAGPIE_WORKBUDDY_REASONING_SUMMARY=auto` sends it here. It is kept off
+  because, unlike the cache window, it asks the model for something extra in
+  the reply, and no measurement of what WorkBuddy's gateway does with it has
+  been made; the cache window is the client's own field and costs the reply
+  nothing. A value the caller named is never rewritten, and a Claude model on
+  Messages goes as the agent sent it.
+- The enterprise's `member-custom-model-policy/user-check` before its own
+  `custom:` models are listed.
+- Since 5.13.2, **`X-Device-Id`, `X-Channel-Device-Id` and `X-Device-Name`**
+  on the browser sign-in's `POST /v2/plugin/auth/state`: the desktop's
+  device-report headers. The two ids are the app's own `~/.workbuddy/device-id`
+  (or `WORKBUDDY_DEVICE_ID`, taken when it is 8-64 of a-z, 0-9 and -), and the
+  name is the computer's name with `.local` dropped, at most 64 characters,
+  URI-encoded. The app's files are read, never written.
+
+`MAGPIE_WORKBUDDY_DIR` points at the installed app so these follow it;
+`MAGPIE_WORKBUDDY_DEVICE_ID` and `MAGPIE_WORKBUDDY_DEVICE_TOKEN` name the
+two ids outright.
+
+### Checking it against the install
+
+The fingerprints above are read off an installed app, so they are only right
+while the install says the same. `conformance.test.mjs` reads the app
+`MAGPIE_WORKBUDDY_DIR` points at and fails when the two have drifted:
+
+- the app and CLI versions the User-Agent carries are its
+  `install-manifest.json` and `cli/package.json`;
+- the TuringShield channel and the QIMEI app keys are its `product.json`;
+- every string the emulation is built on (`X-Agent-Core` and `agent-cli`,
+  `x-codebuddy-request`, `X-Model-ID`, `X-Client-*`, `X-Device-Token`,
+  `member-custom-model-policy/user-check`, `cache_retention`,
+  `reasoning_summary`, `YybClickId`) is still in the CLI bundle it ships;
+- and a chat actually goes out with those versions and headers.
+
+Without an install there is nothing to compare against and the four tests
+skip, so CI needs no app:
+
+```sh
+tmp=$(mktemp -d); HOME=$tmp USERPROFILE=$tmp \
+  MAGPIE_WORKBUDDY_DIR=/path/to/WorkBuddy bun test packages/workbuddy/conformance.test.mjs
+```
+
+A red one here names the next thing to reverse, not a broken request.
+
+### What 5.13.2 changed (checked 2026-12-20)
+
+WorkBuddy 5.13.2 was installed on 2026-12-18 (Electron 37.10.3-47). Its CLI is
+still 2.185.0, the same as 5.13.1, so the model-request headers and body this
+package sends are unchanged: `X-Agent-Core: agent-cli`, `x-codebuddy-request`,
+`X-Model-ID`, the trace, `X-Client-*`, the device list, `X-Device-Token`,
+`cache_retention`, `reasoning_summary`. The desktop's gateway header builder
+(`applyGatewayHeaders`) is unchanged too. The TuringShield channel `109144`,
+the QIMEI app keys, 58 models and 21 agents in `product.json` are the same;
+the sign-in routes are still the wildcard `/v2/*/auth/state`, `/auth/token`,
+`/login/account` and so on, which the plugin's `/v2/plugin/...` paths match.
+
+New, and sent since 0.2.74: the desktop's **device-report** headers
+(`X-Device-Id`, `X-Channel-Device-Id`, `X-Device-Name`) on the paths that
+carry a sign-in's state or a device report — `/auth/state`,
+`/auth-v2/realms/<realm>/signin/<id>/login` and `/auth/sessions/report`. The
+browser sign-in's `POST /v2/plugin/auth/state` now carries them.
+
+New, not sent by this package:
+
+- **`POST /v2/plugin/auth/sessions/report`** once per device (no body; bearer
+  token and `X-Domain`), then **`POST /v2/plugin/auth/sessions/heartbeat`**
+  on a timer the answer sets — `next_heartbeat_seconds`, 30 s by default,
+  clamped to 10–3600 s; a failed heartbeat backs off to 5 minutes, a 404/501
+  is retried every 30 minutes. This is the desktop's `SessionPresenceService`;
+  this package keeps no background presence.
+- **`POST /v2/plugin/device/auth/code`**, a one-time browser login code that
+  the desktop turns into `/console/client-login?code=…&target=…` for its
+  own browser sign-in flow; this package's sign-in does not use it.

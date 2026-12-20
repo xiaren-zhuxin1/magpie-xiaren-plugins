@@ -14,6 +14,8 @@ import { closeSync, createReadStream, mkdirSync, openSync, readFileSync, readdir
 import { arch, cpus, homedir, hostname, release, totalmem, userInfo } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { createGunzip, gzipSync } from "node:zlib"
+import { createRequire } from "node:module"
+import { execFile, execFileSync } from "node:child_process"
 
 // SIGN_IN is how a browser sign-in waits for WorkBuddy to confirm it:
 // asking every poll ms for at most total ms, each ask given ask ms to be
@@ -77,6 +79,21 @@ const AI_MODELS = [
   ["minimax-m3", "MiniMax-M3", 512000],
 ]
 
+
+// Where the installed app is, when someone says so: MAGPIE_WORKBUDDY_DIR. The
+// versions above are per site; this package's device work reads the install
+// (its QIMEI cache, its product.json, its TuringShield bridge) when it is set.
+const WORKBUDDY_DIR_ENV = "MAGPIE_WORKBUDDY_DIR"
+const workbuddyDir = () => String(process.env[WORKBUDDY_DIR_ENV] ?? "").trim()
+
+const readPackageJson = (file) => {
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"))
+    return parsed !== null && typeof parsed === "object" ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
 const SITES = {
   workbuddy: {
     id: "workbuddy",
@@ -973,6 +990,12 @@ function sign(site, a, headers) {
   headers.set("X-Agent-Purpose", "conversation")
   headers.set("X-IDE-Name", "WorkBuddy")
   headers.set("X-IDE-Version", appOf(site))
+  // this fork's client emulation: the app's own client identity, its device
+  // list and the TuringShield token, from providers rather than per endpoint
+  for (const [k, v] of Object.entries(clientIdentityHeaders(site))) headers.set(k, v)
+  for (const [k, v] of Object.entries(deviceHeaders())) headers.set(k, v)
+  const token = deviceToken()
+  if (token) headers.set("X-Device-Token", token)
   for (const [k, v] of Object.entries(enterpriseHeaders(a))) headers.set(k, v)
 }
 
@@ -981,6 +1004,357 @@ function sign(site, a, headers) {
 // buildUserAgent puts the platform (CLIENT_INFO_PLATFORM "WorkBuddy", at
 // the app's version) first, then the CLI's applicationName at the same
 // version, then CLIENT_INFO_USER_AGENT_EXTENSION, "CLI/<its version>".
+// ---- this fork's client emulation -------------------------------------------
+// WorkBuddy's desktop app puts more on a request than the headers above: its
+// own client identity, the device its auth-state provider adds, the
+// TuringShield token, a trace, and the gateway's two. Read off WorkBuddy
+// 5.13.1 (CLI 2.185.0) on 2026-12-14 and again on 5.13.2 (CLI 2.185.0) on
+// 2026-12-20; each is described where it is built.
+
+// client-identity.js: the app's own product, platform word and version.
+const CLIENT_PRODUCT = "workbuddy-desktop"
+const CLIENT_PLATFORMS = { darwin: "macos", win32: "windows", linux: "linux" }
+
+function safeHeaderValue(v) {
+  const s = String(v ?? "").trim()
+  return s && /^[\x20-\x7E]+$/.test(s) && !/[;,()<>@:\\"[\]?={}]/.test(s) ? s.replace(/\s+/g, "-") : ""
+}
+
+function clientIdentityHeaders(site) {
+  const out = { "X-Client-Product": CLIENT_PRODUCT }
+  const platform = CLIENT_PLATFORMS[process.platform]
+  if (platform) out["X-Client-Platform"] = platform
+  const version = safeHeaderValue(appOf(site))
+  if (version) out["X-Client-Version"] = version
+  return out
+}
+
+// X-Device-Id-List / X-Custom-Channel-Id: the auth-state provider's two, with
+// the QIMEI id from the app's own cache (~/.workbuddy/qimei-cache.json, read
+// only) or its SDK when MAGPIE_WORKBUDDY_DIR points at an install, and, since
+// 5.12.3, the app-store click id — {qimei36} plus {clickId, mediaCode: "yyb"},
+// the list sent when either is there.
+const DEVICE_ID_ENV = "MAGPIE_WORKBUDDY_DEVICE_ID"
+const DEVICE_CHANNEL_ID = "unknown"
+const QIMEI_APP_KEY = { darwin: "0MAC070JLSCWV1CM", win32: "0WIN070JLSH64IEE" }
+const device = { id: undefined, started: false }
+
+const qimeiCacheFile = () => join(homedir(), ".workbuddy", "qimei-cache.json")
+
+function cachedQimei36() {
+  try {
+    const parsed = JSON.parse(readFileSync(qimeiCacheFile(), "utf8"))
+    return typeof parsed?.qimei36 === "string" && parsed.qimei36.trim() ? parsed.qimei36.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function qimeiAppKey(dir) {
+  const product = readPackageJson(join(dir, "resources", "app.asar.unpacked", "cli", "product.json"))
+  const named = product?.config?.qimei36AppKey?.[process.platform]
+  return typeof named === "string" && named.trim() ? named.trim() : QIMEI_APP_KEY[process.platform] ?? ""
+}
+
+function startQimei() {
+  if (device.started) return
+  device.started = true
+  const given = String(process.env[DEVICE_ID_ENV] ?? "").trim()
+  if (given) {
+    device.id = given
+    return
+  }
+  const cached = cachedQimei36()
+  if (cached) {
+    device.id = cached
+    return
+  }
+  const dir = workbuddyDir()
+  const appKey = dir ? qimeiAppKey(dir) : ""
+  if (!dir || !appKey) return
+  const entry = join(dir, "resources", "app.asar.unpacked", "node_modules", "@tencent", "qimei-node", "src",
+    process.platform === "win32" ? "win" : "mac", "index.js")
+  try {
+    const loaded = createRequire(import.meta.url)(entry)
+    const Qimei = loaded?.default ?? loaded
+    const sdk = new Qimei({ appKey, dllPath: join(dir, "resources", "qimei.dll"), appVersion: appOf(SITES.workbuddy) })
+    Promise.resolve(sdk.getQimei36())
+      .then((id) => {
+        const value = typeof id === "string" ? id.trim() : ""
+        if (value) device.id = value
+      })
+      .catch(() => {})
+  } catch {}
+}
+
+const CLICK_ID_ENV = "CODEBUDDY_YYB_CLICK_ID"
+const click = { id: undefined, read: false }
+
+function yybClickId() {
+  if (click.read) return click.id
+  click.read = true
+  const given = String(process.env[CLICK_ID_ENV] ?? "").trim()
+  if (given) {
+    click.id = given
+    return click.id
+  }
+  if (process.platform !== "win32") return click.id
+  for (const hive of ["HKCU", "HKLM"]) {
+    try {
+      const out = execFileSync("reg", ["query", `${hive}\\Software\\WorkBuddy`, "/v", "YybClickId"], {
+        encoding: "utf8",
+        timeout: 3000,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+      const said = /YybClickId\s+REG_SZ\s+(.+)/.exec(String(out))
+      if (said && said[1].trim()) {
+        click.id = said[1].trim()
+        return click.id
+      }
+    } catch {}
+  }
+  return click.id
+}
+
+function deviceHeaders() {
+  startQimei()
+  const out = { "X-Custom-Channel-Id": DEVICE_CHANNEL_ID }
+  const qimei = device.id
+  const clicked = yybClickId()
+  if (qimei || clicked) {
+    out["X-Device-Id-List"] = JSON.stringify({
+      ...(qimei ? { qimei36: qimei } : {}),
+      ...(clicked ? { clickId: clicked, mediaCode: "yyb" } : {}),
+    })
+  }
+  return out
+}
+
+// device-report (5.13.2): the desktop's HTTP layer adds three headers to the
+// requests that carry a sign-in's state or a device report — POST
+// /v2/plugin/auth/state, a realm login, POST /v2/plugin/auth/sessions/report.
+// X-Device-Id and X-Channel-Device-Id are the same id, the app's own
+// (~/.workbuddy/device-id, or WORKBUDDY_DEVICE_ID when it names one the way
+// the app takes it: 8-64 of a-z, 0-9 and -); X-Device-Name is the computer's
+// name, ".local" dropped, at most 64 characters, URI-encoded. Only the
+// sign-in state request is made here; the file is read, never written.
+const DEVICE_REPORT_ID_ENV = "WORKBUDDY_DEVICE_ID"
+const DEVICE_REPORT_ID_RE = /^[a-z0-9-]{8,64}$/
+const DEVICE_REPORT_NAME_MAX = 64
+
+function deviceReportId() {
+  const given = String(process.env[DEVICE_REPORT_ID_ENV] ?? "").trim().toLowerCase()
+  if (given && DEVICE_REPORT_ID_RE.test(given)) return given
+  try {
+    const dir = String(process.env.WORKBUDDY_CONFIG_DIR ?? "").trim() || join(homedir(), ".workbuddy")
+    const id = readFileSync(join(dir, "device-id"), "utf8").trim().toLowerCase()
+    if (id) return id
+  } catch {}
+  return ""
+}
+
+function deviceReportName() {
+  let name = ""
+  try {
+    name = hostname()
+  } catch {}
+  const trimmed = String(name ?? "").trim().replace(/\.local$/i, "")
+  if (!trimmed) return ""
+  return encodeURIComponent(Array.from(trimmed).slice(0, DEVICE_REPORT_NAME_MAX).join(""))
+}
+
+function deviceReportHeaders() {
+  const id = deviceReportId()
+  if (!id) return {}
+  const out = { "X-Device-Id": id, "X-Channel-Device-Id": id }
+  const name = deviceReportName()
+  if (name) out["X-Device-Name"] = name
+  return out
+}
+
+// X-Device-Token: the TuringShield token, asked of the app's own N-API bridge
+// in a child node (turing-sdk.js: configure(channelId, productName,
+// productVersion) then fetchDeviceToken), channelId 109144, five minutes.
+const DEVICE_TOKEN_ENV = "MAGPIE_WORKBUDDY_DEVICE_TOKEN"
+const TURING_CHANNEL_ID = 109144
+const TURING_TTL_MS = 5 * 60 * 1000
+const TURING_ASK_MS = 25 * 1000
+const turing = { token: "", at: 0, asking: false }
+
+function turingChannelId(dir) {
+  const product = dir ? readPackageJson(join(dir, "resources", "app.asar.unpacked", "cli", "product.json")) : undefined
+  const named = product?.config?.turingSdk?.channelId
+  return Number.isInteger(named) && named > 0 && named <= 2147483647 ? named : TURING_CHANNEL_ID
+}
+
+const turingBridgeFile = (dir) => join(dir, "resources", "app.asar.unpacked", "native", "turing-sdk", "index.cjs")
+
+function askTuring(dir, channelId, done) {
+  const script = [
+    `const bridge = require(${JSON.stringify(turingBridgeFile(dir))})`,
+    `if (!bridge.isSupported()) { process.stdout.write(JSON.stringify({ ok: false, error: bridge.getLoadError() }) + "\\n"); process.exit(0) }`,
+    `bridge.configure(${channelId}, "WorkBuddy", ${JSON.stringify(appOf(SITES.workbuddy))})`,
+    `bridge.fetchDeviceToken({ usingCachedMessage: true, includesOutdatedMessage: true, includesDeviceInfo: true, timeoutMs: 15000 })`,
+    `  .then((t) => process.stdout.write(JSON.stringify({ ok: true, token: String(t) }) + "\\n"))`,
+    `  .catch((e) => process.stdout.write(JSON.stringify({ ok: false, error: String((e && e.message) || e) }) + "\\n"))`,
+  ].join("\n")
+  try {
+    execFile(process.execPath, ["-e", script], { timeout: TURING_ASK_MS, windowsHide: true }, (err, stdout) => {
+      if (err) {
+        done("")
+        return
+      }
+      const lines = String(stdout ?? "").trim().split(/\r?\n/)
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const said = JSON.parse(lines[i])
+          done(said?.ok && typeof said.token === "string" && said.token.trim() ? said.token.trim() : "")
+          return
+        } catch {}
+      }
+      done("")
+    })
+  } catch {
+    done("")
+  }
+}
+
+function startTuring() {
+  if (turing.asking) return
+  const dir = workbuddyDir()
+  if (!dir) return
+  try {
+    statSync(turingBridgeFile(dir))
+  } catch {
+    turing.at = Date.now()
+    return
+  }
+  turing.asking = true
+  askTuring(dir, turingChannelId(dir), (token) => {
+    turing.asking = false
+    turing.at = Date.now()
+    if (token) turing.token = token
+  })
+}
+
+function deviceToken() {
+  const given = String(process.env[DEVICE_TOKEN_ENV] ?? "").trim()
+  if (given) return given
+  if (!turing.token || Date.now() - turing.at >= TURING_TTL_MS) startTuring()
+  return turing.token
+}
+
+// applyTraceHeaders: one trace per request, in the gateway's own spellings.
+function traceHeaders() {
+  const trace = randomBytes(16).toString("hex")
+  const span = randomBytes(8).toString("hex")
+  return {
+    traceparent: `00-${trace}-${span}-01`,
+    b3: `${trace}-${span}-1-${randomBytes(8).toString("hex")}`,
+    "X-B3-TraceId": trace,
+    "X-B3-SpanId": span,
+    "X-B3-Sampled": "1",
+    "X-Trace-ID": trace,
+  }
+}
+
+// cache_retention / reasoning_summary: the CLI's two body fields. The cache
+// window is the client's own and sent by default; the summary is off unless
+// MAGPIE_WORKBUDDY_REASONING_SUMMARY=auto asks. Both are set in as bytes so a
+// long chat is still parsed once and not rewritten.
+const CACHE_RETENTION_ENV = "MAGPIE_WORKBUDDY_CACHE_RETENTION"
+const REASONING_SUMMARY_ENV = "MAGPIE_WORKBUDDY_REASONING_SUMMARY"
+const CACHE_OFF_ENV = "CODEBUDDY_DISABLE_PROMPT_CACHING_1H"
+
+// cacheRetention is the window to name: the client's own by default ("long",
+// or "short" under its CODEBUDDY_DISABLE_PROMPT_CACHING_1H), long|short when
+// named, and nothing at all when turned off (off, none, false, 0) - the one
+// way this fork's request stops being the client's own.
+function cacheRetention() {
+  const named = String(process.env[CACHE_RETENTION_ENV] ?? "").trim().toLowerCase()
+  if (named === "long" || named === "short") return named
+  if (named === "off" || named === "none" || named === "false" || named === "0") return ""
+  const off = String(process.env[CACHE_OFF_ENV] ?? "").trim().toLowerCase()
+  return off === "1" || off === "true" ? "short" : "long"
+}
+
+function bodyFields(chat) {
+  const out = {}
+  if (!chat || typeof chat !== "object") return out
+  if (chat.cache_retention === undefined) {
+    const retain = cacheRetention()
+    if (retain) out.cache_retention = retain
+  }
+  if (chat.reasoning_summary === undefined && namesEffort(chat) && String(process.env[REASONING_SUMMARY_ENV] ?? "").trim().toLowerCase() === "auto") {
+    out.reasoning_summary = "auto"
+  }
+  return out
+}
+
+function withFields(body, fields) {
+  const keys = Object.keys(fields)
+  if (typeof body !== "string" || !keys.length) return body
+  const i = body.lastIndexOf("}")
+  if (i < 0) return body
+  const open = /\{\s*$/.test(body.slice(0, i))
+  const tail = keys.map((k) => JSON.stringify(k) + ":" + JSON.stringify(fields[k])).join(",")
+  return body.slice(0, i) + (open ? "" : ",") + tail + "}" + body.slice(i + 1)
+}
+
+// The enterprise's custom-model policy: GET
+// /v2/enterprises/<id>/member-custom-model-policy/user-check, 1.5s, five
+// minutes cached, thirty seconds fail-open, a 401 as allowed, and only while
+// productFeatures.EnableEnterpriseCustomModelPolicy is on.
+const POLICY_TTL_MS = 5 * 60 * 1000
+const POLICY_FAIL_OPEN_MS = 30 * 1000
+const POLICY_ASK_MS = 1500
+const policies = new Map()
+
+const policyKey = (site, a) => `${site.id}|${a?.enterpriseId ?? ""}|${a?.uid ?? ""}`
+
+async function customModelPolicy(site, a) {
+  const key = policyKey(site, a)
+  const hit = policies.get(key)
+  if (hit && Date.now() - hit.at < (hit.failOpen ? POLICY_FAIL_OPEN_MS : POLICY_TTL_MS)) return hit
+  const keep = (reason, failOpen) => ({ allowed: true, reason, failOpen })
+  let told = keep()
+  if (a?.enterpriseId) {
+    const headers = new Headers()
+    sign(site, a, headers)
+    headers.set("Accept", "application/json")
+    const path = `/v2/enterprises/${encodeURIComponent(a.enterpriseId)}/member-custom-model-policy/user-check`
+    try {
+      const res = await fetch(endpointOf(site, a) + path, { headers, signal: AbortSignal.timeout(POLICY_ASK_MS) })
+      if (res.status === 401) told = keep("unauthorized", false)
+      else if (!res.ok) told = keep(`HTTP ${res.status}`, true)
+      else {
+        const env = await res.json().catch(() => null)
+        const data = env && typeof env === "object" && env.data && typeof env.data === "object" ? env.data : env
+        if (env && typeof env.code === "number" && env.code !== 0) told = keep(`code ${env.code}`, true)
+        else if (!data || typeof data.allowed !== "boolean") told = keep("no answer shape", true)
+        else {
+          const reason = typeof data.reason === "string" ? data.reason : undefined
+          told = { allowed: data.allowed === true && reason !== "INVALID_MODE", reason, failOpen: false }
+        }
+      }
+    } catch (e) {
+      const why = e?.name === "TimeoutError" || e?.name === "AbortError" ? "timed out" : String(e?.message ?? e)
+      told = keep(why, true)
+    }
+  }
+  const out = { ...told, at: Date.now() }
+  if (policies.size > 64) policies.clear()
+  policies.set(key, out)
+  return out
+}
+
+async function mayUseCustomModels(site, a, cfg) {
+  if (!a?.enterpriseId) return { allowed: true, reason: "personal" }
+  if (cfg?.productFeatures?.EnableEnterpriseCustomModelPolicy !== true) return { allowed: true, reason: "feature off" }
+  return customModelPolicy(site, a)
+}
+
 function cliAgent(site) {
   const app = appOf(site)
   return `WorkBuddy/${app} ${site.appName}/${app} CLI/${cliOf(site)}`
@@ -1035,6 +1409,12 @@ function chatHeaders(site, headers, model) {
   headers.set("X-Agent-Type", "main")
   if (site.runtime) headers.set("X-Agent-Runtime", site.runtime)
   else headers.delete("X-Agent-Runtime")
+  // this fork: the core that makes the call, the gateway's own two, and a trace
+  headers.set("X-Agent-Core", "agent-cli")
+  headers.set("x-codebuddy-request", "1")
+  if (typeof model === "string" && model.trim()) headers.set("X-Model-ID", model)
+  else headers.delete("X-Model-ID")
+  for (const [k, v] of Object.entries(traceHeaders())) headers.set(k, v)
   headers.set("Accept", "application/json")
   headers.set("X-Stainless-Retry-Count", "0")
   headers.set("X-Stainless-Timeout", "1200")
@@ -2842,7 +3222,9 @@ async function sendReports(site, a, bodies) {
         headers: {
           Accept: "application/json, text/plain, */*", "Content-Type": "application/json", "User-Agent": cliAgent(site),
           "X-Request-ID": hex(), "X-Product": "SaaS", Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "",
-          "X-Domain": domainOf(site, a), "X-Requested-With": "XMLHttpRequest", ...enterpriseHeaders(a),
+          "X-Domain": domainOf(site, a), "X-Requested-With": "XMLHttpRequest",
+          ...(deviceToken() ? { "X-Device-Token": deviceToken() } : {}), ...clientIdentityHeaders(site), ...deviceHeaders(),
+          ...enterpriseHeaders(a),
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(15000),
@@ -3896,6 +4278,8 @@ async function browserSignIn(site) {
       "X-No-User-Id": "true",
       "X-No-Enterprise-Id": "true",
       "X-No-Department-Info": "true",
+      // 5.13.2: the desktop's device-report headers on the sign-in state
+      ...deviceReportHeaders(),
     }, {})
   } catch (e) {
     if (e instanceof WBError || e?.name === "AbortError") throw e
@@ -4233,7 +4617,8 @@ function meterAsked(site, a, path, body = {}, signal = AbortSignal.timeout(20000
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json", "User-Agent": agent,
       Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "", "X-Domain": domainOf(site, a), "X-Product": "SaaS",
-      "X-IDE-Type": "WorkBuddy", ...lang, ...enterpriseHeaders(a) },
+      "X-IDE-Type": "WorkBuddy", ...lang, ...(deviceToken() ? { "X-Device-Token": deviceToken() } : {}),
+      ...clientIdentityHeaders(site), ...deviceHeaders(), ...enterpriseHeaders(a) },
     body: JSON.stringify(body),
     signal,
   })
@@ -6508,7 +6893,10 @@ async function liveModels(site, a) {
   // appends models tagged "custom" or "chat" too; those in a desktop's
   // config are its own local models, with their own url and apiKey, and
   // aren't WorkBuddy's to serve, so they stay out.
-  if (cli) {
+  // the enterprise may forbid its own models to this member: ask before
+  // listing them (customModelPolicy), as the CLI does
+  const mayListCustom = cli ? (await mayUseCustomModels(site, a, cfg)).allowed : false
+  if (cli && mayListCustom) {
     for (const d of models) {
       if (typeof d?.id === "string" && d.id.startsWith("custom:") && !seen.has(d.id)) add(d.id, d)
     }
@@ -6519,7 +6907,7 @@ async function liveModels(site, a) {
   // entries ("custom:<name>|<name>") with the plan's models (plugins#1015).
   // /v3/config does not carry them for every enterprise, so reading only it
   // left these models unlisted. A failure here keeps the plan's models.
-  if (cli && typeof a?.enterpriseId === "string" && a.enterpriseId.trim()) {
+  if (cli && mayListCustom && typeof a?.enterpriseId === "string" && a.enterpriseId.trim()) {
     try {
       const headers = new Headers()
       sign(site, a, headers)
@@ -7483,6 +7871,9 @@ function makePlugin(site) {
             if (!native && endsAfterTools.has(model) && replyAfterToolsOn(chat)) changed = true
             if (changed) body = JSON.stringify(chat)
             else if (grownFor) body = withVars(body, chat.extra_vars)
+            // this fork's two body fields go in as bytes, before the closing
+            // brace, so a long chat is still parsed once and not rewritten
+            if (!native) body = withFields(body, bodyFields(chat))
             // a chat that offered tools may be waiting on a call DeepSeek's
             // closing tags are all that is left of (undsml)
             const offered = completion && offersTools(chat)
@@ -7977,4 +8368,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }
+export const _internal = { OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, TURING_CHANNEL_ID, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS, yybClickId, click, CLICK_ID_ENV, QIMEI_APP_KEY, CLIENT_PRODUCT, deviceReportHeaders, deviceReportId, deviceReportName }
