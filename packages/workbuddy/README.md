@@ -891,7 +891,9 @@ installed app (WorkBuddy 5.13.2, CLI 2.185.0 on 2026-12-20):
   5.12.3, `{clickId, mediaCode: "yyb"}` from `CODEBUDDY_YYB_CLICK_ID` or
   Windows' `Software\WorkBuddy` value `YybClickId`.
 - **`X-Device-Token`** — the TuringShield token, asked of the app's own
-  N-API bridge in a child node (channel 109144, five minutes).
+  N-API bridge in a child node (channel 109144, five minutes). Since 0.2.80
+  it is asked at load, and a request waits for it (at most 8 s) while it is
+  still on its way, so even the first chat usually carries one.
 - **`x-codebuddy-request: 1`**, **`X-Model-ID`**, and one trace per request
   (`traceparent`, `b3`, `X-B3-*`, `X-Trace-ID`); **`X-Agent-Core:
   agent-cli`** from 2.185.0.
@@ -917,6 +919,21 @@ installed app (WorkBuddy 5.13.2, CLI 2.185.0 on 2026-12-20):
   (or `WORKBUDDY_DEVICE_ID`, taken when it is 8-64 of a-z, 0-9 and -), and the
   name is the computer's name with `.local` dropped, at most 64 characters,
   URI-encoded. The app's files are read, never written.
+- Since 0.2.80 the client identity and device headers go on **every request
+  to the API origin**, not only the model requests `sign()` signs: the
+  sign-in state, its token polls and `/login/account`, the accounts list and
+  the token refresh carry `X-Client-*`, `X-Custom-Channel-Id`,
+  `X-Device-Id-List` and `X-Device-Token` too, as the desktop's outbound
+  header sources put them on every request to their origin.
+- Since 0.2.80 the desktop's **session presence** is kept: after a sign-in,
+  `POST /v2/plugin/auth/sessions/report` once per device and account (with
+  the device-report headers), then `POST /v2/plugin/auth/sessions/heartbeat`
+  on the answer's `next_heartbeat_seconds` (30 s, clamped 10–3600 s; a
+  failure backs off to 5 minutes, a 404/501 is retried every 30 minutes).
+  The reported marker is the desktop's own
+  `~/.workbuddy/auth/<authID>.device-report`, so the two never report one
+  device twice; API keys have no session to keep. `MAGPIE_WORKBUDDY_PRESENCE=off`
+  stops it (tests never start it).
 
 `MAGPIE_WORKBUDDY_DIR` points at the installed app for the device work (its
 QIMEI cache, its `product.json`, its TuringShield bridge) and for
@@ -969,14 +986,16 @@ carry a sign-in's state or a device report — `/auth/state`,
 `/auth-v2/realms/<realm>/signin/<id>/login` and `/auth/sessions/report`. The
 browser sign-in's `POST /v2/plugin/auth/state` now carries them.
 
-New, not sent by this package:
+The desktop's **session presence** (`SessionPresenceService`) is sent since
+0.2.80: `POST /v2/plugin/auth/sessions/report` once per device and account
+(no body, with the device-report headers), then
+`POST /v2/plugin/auth/sessions/heartbeat` on the interval the answer sets —
+`next_heartbeat_seconds`, 30 s by default, clamped to 10–3600 s; a failed
+heartbeat backs off to 5 minutes and a 404/501 is retried every 30 minutes.
+The reported marker is the desktop's own
+(`~/.workbuddy/auth/<authID>.device-report`).
 
-- **`POST /v2/plugin/auth/sessions/report`** once per device (no body; bearer
-  token and `X-Domain`), then **`POST /v2/plugin/auth/sessions/heartbeat`**
-  on a timer the answer sets — `next_heartbeat_seconds`, 30 s by default,
-  clamped to 10–3600 s; a failed heartbeat backs off to 5 minutes, a 404/501
-  is retried every 30 minutes. This is the desktop's `SessionPresenceService`;
-  this package keeps no background presence.
-- **`POST /v2/plugin/device/auth/code`**, a one-time browser login code that
-  the desktop turns into `/console/client-login?code=…&target=…` for its
-  own browser sign-in flow; this package's sign-in does not use it.
+New, not sent by this package: **`POST /v2/plugin/device/auth/code`**, a
+one-time browser login code that the desktop turns into
+`/console/client-login?code=…&target=…` for its own browser sign-in flow;
+this package's sign-in does not use it.

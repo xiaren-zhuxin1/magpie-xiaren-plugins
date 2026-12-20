@@ -417,6 +417,11 @@ async function call(site, method, path, headers = {}, body, signal = AbortSignal
       "Content-Type": "application/json",
       Accept: "application/json",
       "User-Agent": "WorkBuddy/" + appOf(site),
+      // this fork: the client identity and device headers the desktop's
+      // outbound header sources put on every request to its origin
+      ...clientIdentityHeaders(site),
+      ...deviceHeaders(),
+      ...(deviceToken() ? { "X-Device-Token": deviceToken() } : {}),
       ...headers,
     },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -997,6 +1002,8 @@ function sign(site, a, headers) {
   const token = deviceToken()
   if (token) headers.set("X-Device-Token", token)
   for (const [k, v] of Object.entries(enterpriseHeaders(a))) headers.set(k, v)
+  // this fork: keep the session present, as the desktop does (see presenceObserve)
+  presenceObserve(site, a)
 }
 
 // ---- this fork's client emulation -------------------------------------------
@@ -1175,7 +1182,7 @@ const DEVICE_TOKEN_ENV = "MAGPIE_WORKBUDDY_DEVICE_TOKEN"
 const TURING_CHANNEL_ID = 109144
 const TURING_TTL_MS = 5 * 60 * 1000
 const TURING_ASK_MS = 25 * 1000
-const turing = { token: "", at: 0, asking: false }
+const turing = { token: "", at: 0, asking: false, pending: null }
 
 function turingChannelId(dir) {
   const product = dir ? readPackageJson(join(dir, "resources", "app.asar.unpacked", "cli", "product.json")) : undefined
@@ -1216,21 +1223,26 @@ function askTuring(dir, channelId, done) {
 }
 
 function startTuring() {
-  if (turing.asking) return
+  if (turing.pending) return turing.pending
   const dir = workbuddyDir()
-  if (!dir) return
+  if (!dir) return Promise.resolve("")
   try {
     statSync(turingBridgeFile(dir))
   } catch {
     turing.at = Date.now()
-    return
+    return Promise.resolve("")
   }
   turing.asking = true
-  askTuring(dir, turingChannelId(dir), (token) => {
-    turing.asking = false
-    turing.at = Date.now()
-    if (token) turing.token = token
+  turing.pending = new Promise((resolve) => {
+    askTuring(dir, turingChannelId(dir), (token) => {
+      turing.asking = false
+      turing.at = Date.now()
+      if (token) turing.token = token
+      turing.pending = null
+      resolve(token)
+    })
   })
+  return turing.pending
 }
 
 function deviceToken() {
@@ -1238,6 +1250,203 @@ function deviceToken() {
   if (given) return given
   if (!turing.token || Date.now() - turing.at >= TURING_TTL_MS) startTuring()
   return turing.token
+}
+
+// deviceTokenAsync is the desktop's habit before a prompt: it asks its SDK for
+// the token first, so the first request carries one too. Here it waits for the
+// ask already in flight (the module starts one at load), at most
+// TURING_WARM_WAIT_MS, then lets the request go with whatever it has - a slow
+// or missing bridge never holds a chat for good.
+const TURING_WARM_WAIT_MS = 8000
+function deviceTokenAsync() {
+  const given = String(process.env[DEVICE_TOKEN_ENV] ?? "").trim()
+  if (given) return Promise.resolve(given)
+  if (turing.token && Date.now() - turing.at < TURING_TTL_MS) return Promise.resolve(turing.token)
+  const pending = startTuring()
+  if (!pending) return Promise.resolve(turing.token)
+  return Promise.race([pending, new Promise((r) => setTimeout(() => r(""), TURING_WARM_WAIT_MS))]).then(() => deviceToken())
+}
+
+// ask the bridge at load so a token is usually ready before the first prompt;
+// tests (NODE_ENV=test) do not spawn it
+if (process.env.NODE_ENV !== "test" && workbuddyDir()) startTuring()
+
+// SessionPresenceService (5.13.2): after a sign-in the desktop reports its
+// device once per account and device — POST /v2/plugin/auth/sessions/report,
+// no body, with the device-report headers — and then keeps the session alive
+// with POST /v2/plugin/auth/sessions/heartbeat every next_heartbeat_seconds
+// the answer names (30 s by default, clamped to 10–3600 s; a failed one backs
+// off to 5 minutes; 404/501 is tried again every 30 minutes). The "reported"
+// marker is the desktop's own (~/.workbuddy/auth/<authID>.device-report), so
+// the two never report one device twice. API keys have no session to keep.
+const PRESENCE_LOGIN_DELAY_MS = 500
+const PRESENCE_DEFAULT_MS = 30 * 1000
+const PRESENCE_MIN_MS = 10 * 1000
+const PRESENCE_MAX_MS = 60 * 60 * 1000
+const PRESENCE_BACKOFF_MAX_MS = 5 * 60 * 1000
+const PRESENCE_NOT_FOUND_MS = 30 * 60 * 1000
+const PRESENCE_ENV = "MAGPIE_WORKBUDDY_PRESENCE"
+const presence = { timer: null, gen: 0, key: "", site: null, account: null, access: "", domain: "", failures: 0, nextMs: 0 }
+
+function presenceEnabled() {
+  const v = String(process.env[PRESENCE_ENV] ?? "").trim().toLowerCase()
+  if (v === "off" || v === "none" || v === "false" || v === "0") return false
+  if (v === "on" || v === "1" || v === "true") return true
+  return process.env.NODE_ENV !== "test"
+}
+
+function presenceDir() {
+  const base = String(process.env.WORKBUDDY_CONFIG_DIR ?? "").trim() || join(homedir(), ".workbuddy")
+  return join(base, "auth")
+}
+
+const presenceMarkerFile = (site) => join(presenceDir(), `${site.authID}.device-report`)
+
+function rawDeviceName() {
+  let name = ""
+  try {
+    name = hostname()
+  } catch {}
+  return String(name ?? "").trim().replace(/\.local$/i, "")
+}
+
+// the desktop's getFriendlyDeviceName minus the URI encoding, joined the way
+// its currentFingerprint joins deviceId, deviceName, uid, enterpriseId
+function presenceFingerprint(a) {
+  const id = deviceReportId()
+  if (!id) return ""
+  return [id, rawDeviceName(), a?.uid ?? "", a?.enterpriseId ?? ""].join("\u001f")
+}
+
+function hasPresenceReported(site, fp) {
+  try {
+    const line = readFileSync(presenceMarkerFile(site), "utf8").split(/\r?\n/)[0]?.trim()
+    return line === fp
+  } catch {
+    return false
+  }
+}
+
+function markPresenceReported(site, fp) {
+  try {
+    mkdirSync(presenceDir(), { recursive: true })
+    const file = presenceMarkerFile(site)
+    const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
+    writeFileSync(tmp, `${fp}\n`, { encoding: "utf8", mode: 0o600 })
+    renameSync(tmp, file)
+  } catch {}
+}
+
+function presenceNextMs(seconds) {
+  const n = Number(seconds)
+  if (!Number.isFinite(n) || n <= 0) return PRESENCE_DEFAULT_MS
+  return Math.min(PRESENCE_MAX_MS, Math.max(PRESENCE_MIN_MS, Math.round(n * 1000)))
+}
+
+function presencePause(site, gen, ms) {
+  if (gen !== presence.gen) return
+  if (presence.timer) clearTimeout(presence.timer)
+  const timer = setTimeout(() => {
+    presence.timer = null
+    presenceTick(site, gen).catch(() => {})
+  }, ms)
+  timer.unref?.()
+  presence.timer = timer
+}
+
+function presenceStop() {
+  presence.gen += 1
+  if (presence.timer) clearTimeout(presence.timer)
+  presence.timer = null
+  presence.key = ""
+  presence.site = null
+  presence.account = null
+  presence.access = ""
+  presence.domain = ""
+  presence.failures = 0
+  presence.nextMs = 0
+}
+
+// presenceObserve is called with every account the plugin signs a request
+// for: a new account (or site) restarts the service, the same one with a
+// renewed token just keeps its access token current.
+function presenceObserve(site, a) {
+  if (!presenceEnabled()) return
+  if (!a || a.source === "key" || !a.access) return
+  const key = `${site.id}|${a.uid ?? ""}|${a.enterpriseId ?? ""}`
+  if (presence.key === key && presence.site === site) {
+    presence.access = a.access
+    if (a.domain) presence.domain = a.domain
+    return
+  }
+  presenceStop()
+  presence.key = key
+  presence.site = site
+  presence.account = a
+  presence.access = a.access
+  presence.domain = a.domain ?? ""
+  const gen = presence.gen
+  presencePause(site, gen, PRESENCE_LOGIN_DELAY_MS)
+}
+
+async function presenceTick(site, gen) {
+  if (gen !== presence.gen) return 0
+  const a = presence.account
+  if (!a || !presence.access) return 0
+  const account = { ...a, access: presence.access, domain: presence.domain || a.domain }
+  const base = {
+    Authorization: "Bearer " + presence.access,
+    "User-Agent": "WorkBuddy/" + appOf(site),
+    ...clientIdentityHeaders(site),
+    ...deviceHeaders(),
+  }
+  if (account.domain) base["X-Domain"] = account.domain
+  const token = deviceToken()
+  if (token) base["X-Device-Token"] = token
+
+  // the device report, once per device and account: the desktop's marker
+  const fp = presenceFingerprint(account)
+  if (fp && !hasPresenceReported(site, fp)) {
+    try {
+      const res = await fetch(endpointOf(site, account) + "/v2/plugin/auth/sessions/report", {
+        method: "POST",
+        headers: { ...base, ...deviceReportHeaders() },
+        signal: AbortSignal.timeout(15000),
+      })
+      const env = await res.json().catch(() => null)
+      const accepted = res.ok && (!env || typeof env.code !== "number" || env.code === 0)
+      if (accepted) markPresenceReported(site, fp)
+    } catch {}
+  }
+  if (gen !== presence.gen) return 0
+
+  let next
+  try {
+    const res = await fetch(endpointOf(site, account) + "/v2/plugin/auth/sessions/heartbeat", {
+      method: "POST",
+      headers: base,
+      signal: AbortSignal.timeout(15000),
+    })
+    if (!res.ok) {
+      if (res.status === 404 || res.status === 501) next = PRESENCE_NOT_FOUND_MS
+      else {
+        presence.failures += 1
+        next = Math.min(PRESENCE_BACKOFF_MAX_MS, PRESENCE_DEFAULT_MS * 2 ** Math.min(presence.failures - 1, 4))
+      }
+    } else {
+      presence.failures = 0
+      const env = await res.json().catch(() => null)
+      const data = env && typeof env === "object" && env.data && typeof env.data === "object" ? env.data : env
+      next = presenceNextMs(data?.next_heartbeat_seconds)
+    }
+  } catch {
+    presence.failures += 1
+    next = Math.min(PRESENCE_BACKOFF_MAX_MS, PRESENCE_DEFAULT_MS * 2 ** Math.min(presence.failures - 1, 4))
+  }
+  if (gen !== presence.gen) return 0
+  presence.nextMs = next
+  presencePause(site, gen, next)
+  return next
 }
 
 // applyTraceHeaders: one trace per request, in the gateway's own spellings.
@@ -4324,6 +4533,7 @@ async function browserSignIn(site) {
 }
 
 function success(site, a, name) {
+  presenceObserve(site, a)
   return {
     type: "success",
     refresh: a.refresh ?? "",
@@ -7725,6 +7935,9 @@ function makePlugin(site) {
             headers.delete("x-api-key")
             headers.delete("content-length")
             const session = sessionOf(headers)
+            // the desktop asks its device token before a prompt; wait for the
+            // ask (bounded) so the first chat carries one too
+            if (process.env.NODE_ENV !== "test") await deviceTokenAsync()
             sign(site, a, headers)
             let body = init?.body
             if (body === undefined && req) body = await req.clone().text()
@@ -8367,4 +8580,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, TURING_CHANNEL_ID, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS, yybClickId, click, CLICK_ID_ENV, QIMEI_APP_KEY, CLIENT_PRODUCT, deviceReportHeaders, deviceReportId, deviceReportName }
+export const _internal = { OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, clientIdentityHeaders, deviceHeaders, deviceToken, traceHeaders, cacheRetention, bodyFields, withFields, cachedQimei36, DEVICE_CHANNEL_ID, TURING_TTL_MS, TURING_CHANNEL_ID, customModelPolicy, mayUseCustomModels, policies, POLICY_TTL_MS, POLICY_FAIL_OPEN_MS, yybClickId, click, CLICK_ID_ENV, QIMEI_APP_KEY, CLIENT_PRODUCT, deviceReportHeaders, deviceReportId, deviceReportName, deviceTokenAsync, turing, presence, presenceObserve, presenceStop, presenceTick, presenceFingerprint, presenceMarkerFile, presenceNextMs, presenceEnabled, rawDeviceName, TURING_WARM_WAIT_MS, device }
